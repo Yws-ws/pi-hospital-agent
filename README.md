@@ -141,6 +141,8 @@ flowchart TD
 
 ### 在运行中插话、实时看同一条答复
 
+只想看 Pi 自身怎样处理 pending？运行 `node examples/native-steering.mjs`。这个[离线问路例子](examples/native-steering.mjs)只调用一次 `session.prompt`；第一遍进行时用 `session.steer` 投递轮椅需求，再断言第二遍读到了补充。它不启动网站，也不替换下文的 Python 运行循环。原生 steering 保留同一 Pi 会话；本项目的 Web 层还负责按账户隔离、风险分流、重新核权和只展示通过检查的最终答案。
+
 运行 `python -m hospital_agent serve` 后，用浏览器打开 [本地客服页](http://127.0.0.1:3100/)，输入医院的**账户令牌**（不是 DeepSeek 密钥）。例如先发“怎么到门诊？”，趁按钮显示“补充本次提问”再发“我推轮椅，从哪边进？”。浏览器里的令牌不进 URL、不存浏览器持久存储。原有 JSON 客户端继续使用 `/v1/chat`。
 
 | 什么时候 | 项目实际执行什么 |
