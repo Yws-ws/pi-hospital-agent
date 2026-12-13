@@ -1,0 +1,204 @@
+import asyncio
+import logging
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .bridge import ServiceError, run_pi
+from .live import LiveRun
+from .policy import DIRECTORY, LOCAL_TOPICS, MAX_QUESTION_CHARS, local_reply, prepare_turn, public_reply_allowed, resolve_reply_style
+
+log = logging.getLogger("uvicorn.error")
+
+
+class Supplement(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS, pattern=r"\S")
+
+
+class ChatInput(Supplement):
+    style: Literal["brief", "steps", "detail"] = "detail"
+    language: Literal["zh", "en"] = "zh"
+    sessionId: str = Field(default="", pattern=r"(?i)^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+    includeMyVisit: bool = False
+
+
+@dataclass
+class Chat:
+    id: str
+    style: str
+    language: str
+    history: list[str]
+    until: float
+    pending_clarification: str | None = None  # 只记客服问了哪一项，不记患者回答、病情或预约明细。
+
+
+@dataclass
+class State:
+    busy: bool = False
+    live: LiveRun | None = None
+    count: int = 0
+    reset: float = 0
+    chat: Chat | None = None
+
+
+async def read_input(request, schema=ChatInput):
+    if request.headers.get("content-type", "").split(";")[0].lower() != "application/json":
+        raise ServiceError(415, "请使用 application/json。")
+    data = bytearray()
+    try:
+        async with asyncio.timeout(15):
+            async for chunk in request.stream():
+                if len(data) + len(chunk) > 8192:
+                    raise ServiceError(413, "请求体超过 8 KiB。")
+                data.extend(chunk)
+    except TimeoutError:
+        raise ServiceError(408, "接收请求超时。") from None
+    try:
+        return schema.model_validate_json(data)
+    except ValidationError:
+        raise ServiceError(400, "请求字段、长度或取值无效。") from None
+
+
+async def wait_for_disconnect(request):
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def complete_turn(request, bridge_call, deadline):
+    worker = asyncio.create_task(bridge_call)
+    disconnect = asyncio.create_task(wait_for_disconnect(request))
+    try:
+        done, _ = await asyncio.wait((worker, disconnect), timeout=deadline, return_when=asyncio.FIRST_COMPLETED)
+        if disconnect in done or worker not in done:
+            raise ServiceError(504, "请求超时或已取消。")
+        return worker.result()
+    finally:
+        for task in (worker, disconnect):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(worker, disconnect, return_exceptions=True)
+
+
+def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline=45):
+    if not key or not key.strip():
+        raise ValueError("请配置 DEEPSEEK_API_KEY。")
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    states = {token: State() for token in accounts}
+
+    @app.exception_handler(ServiceError)
+    async def service_error(request, exc):
+        return JSONResponse({"error": str(exc), "requestId": request.state.request_id},
+                            status_code=exc.status, headers={"Cache-Control": "no-store"})
+
+    @app.get("/healthz")
+    async def health():
+        return {"status": "ok"}
+
+    @app.get("/")
+    async def page():
+        return FileResponse(Path(__file__).with_name("chat.html"), media_type="text/html",
+                            headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY",
+                                     "Referrer-Policy": "no-referrer"})
+
+    def authenticate(request):
+        request.state.request_id = str(uuid4())
+        match = re.fullmatch(r"Bearer ([\w-]{32,128})", request.headers.get("authorization", ""), re.ASCII)
+        if not match or match[1] not in accounts:
+            raise ServiceError(401, "访问令牌无效。")
+        return match[1]
+
+    def charge(state):
+        now = time.monotonic()
+        if now >= state.reset:
+            state.count, state.reset = 0, now + 60
+        state.count += 1
+        if state.count > 12:
+            raise ServiceError(429, "每个账户每分钟最多 12 次查询。")
+        return now
+
+    @app.post("/v1/chat/runs/{run_id}/messages", status_code=202)
+    async def supplement(run_id: str, request: Request):
+        state = states[authenticate(request)]
+        body = await read_input(request, Supplement)
+        if not state.live or state.live.id != run_id:
+            raise ServiceError(404, "运行不存在或已结束。")
+        charge(state)
+        state.live.offer(body.question)
+        return {"accepted": True}
+
+    @app.post("/v1/chat/stream")
+    @app.post("/v1/chat")
+    async def chat(request: Request):
+        token = authenticate(request)
+        body = await read_input(request)
+        state = states[token]
+        if state.busy:
+            raise ServiceError(409, "该账户有正在进行的查询。")
+        now = charge(state)
+        if state.chat and now >= state.chat.until:
+            state.chat = None
+        previous = state.chat if body.sessionId else None
+        if body.sessionId and (not previous or previous.id != body.sessionId):
+            raise ServiceError(404, "会话无效或已过期。")
+        style = previous.style if previous and "style" not in body.model_fields_set else body.style
+        language = previous.language if previous and "language" not in body.model_fields_set else body.language
+        history = previous.history if previous else []
+        patient = accounts[token]
+
+        async def invoke(question, revised=False, progress=None):
+            turn = prepare_turn(question, patient is not None and body.includeMyVisit and not revised, style, history, language)
+            turn["pendingClarification"] = previous.pending_clarification if previous else None
+            options = {"on_progress": progress} if progress is not None else {}
+            result = await bridge(turn, key, model, **options)
+            for ok in result["audit"]:
+                log.info("tool_execution_end requestId=%s ok=%s", request.state.request_id, ok)
+            if result["budget"] is not None:
+                log.info("model_budget requestId=%s level=%s max_tokens=%s total_tokens=%s", request.state.request_id,
+                         result["budget"]["level"], result["budget"]["maxTokens"], result["totalTokens"])
+            return turn, result
+
+        def finish(turn, result, revised=False):
+            topics = result["topics"]
+            reply_style, saved_style = None, style
+            if topics[0] in LOCAL_TOPICS:  # 桥接协议保证受保护主题独占本轮；预约在这里按令牌绑定身份再次核权。
+                reply, sources, mode = local_reply(topics[0], patient, body.includeMyVisit and not revised, language)
+            else:
+                reply = result["reply"]  # DeepSeek 实际生成的工具参数，Python 不重写正文。
+                if not public_reply_allowed(reply, topics, language):
+                    raise ServiceError(502, "本轮生成的内容未通过安全检查，请联系人工服务台。")
+                sources, mode = [topic for topic in topics if topic in DIRECTORY], "model"
+                # 患者原话优先于请求字段和会话默认；只对成功的普通回答采纳风格，不改授权、预算或安全话术。
+                reply_style, saved_style = resolve_reply_style(turn["question"], style, result.get("styleRequest"))
+            # 主题摘要用于“那个科室”；pending 只用于“上次问了什么”，二者都不续传授权。
+            recent = [*history, *(topic for topic in sources if topic in DIRECTORY)]
+            summary = list(reversed(list(dict.fromkeys(reversed(recent)))[:4]))
+            # Pi 追问｜仅在请求成功后保存 Pi 事件返回的标记；失败不提前清除上轮追问。
+            state.chat = Chat(previous.id if previous else str(uuid4()), saved_style, language, summary,
+                              time.monotonic() + 1800, pending_clarification=result["pendingClarification"])
+            return dict(sessionId=state.chat.id, simulated=True, replyMode=mode, replyStyle=reply_style, reply=reply, sources=sources,
+                        reasoning="local" if turn["localTopic"] else turn["level"],
+                        modelCalls=result["modelCalls"], totalTokens=result["totalTokens"])
+
+        def release():
+            state.live = None
+            state.busy = False
+
+        state.busy = True
+        if request.url.path.endswith("/stream"):
+            state.live = LiveRun(body.question, invoke, finish, release, deadline)
+            return state.live
+        try:
+            turn, result = await complete_turn(request, invoke(body.question), deadline)
+            return JSONResponse(finish(turn, result), headers={"Cache-Control": "no-store"})
+        finally:
+            release()
+
+    return app

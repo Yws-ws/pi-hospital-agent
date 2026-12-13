@@ -1,0 +1,83 @@
+{
+  "directory": {
+    "general": {
+      "title": "全科门诊号源",
+      "text_en": "General Medicine is in the east wing on floor 2 of Building A. The simulated schedule showed 12 standard slots at 08:00 Shanghai time on 2026-11-18.",
+      "text": "全科门诊位于 A 楼二层东区。模拟排班（2026-11-18 08:00 上海时间）剩余 12 个普通号。"
+    },
+    "pediatrics": {
+      "title": "儿科号源",
+      "text_en": "Pediatrics is on floor 1 of Building B. The simulated schedule showed 3 standard slots at 08:00 Shanghai time on 2026-11-18.",
+      "text": "儿科位于 B 楼一层。模拟排班（2026-11-18 08:00 上海时间）剩余 3 个普通号。"
+    },
+    "dental": {
+      "title": "口腔科号源",
+      "text_en": "Dentistry is on floor 3 of Building A. All standard slots were booked in the simulated schedule at 08:00 Shanghai time on 2026-11-18.",
+      "text": "口腔科位于 A 楼三层。模拟排班（2026-11-18 08:00 上海时间）普通号已约满。"
+    },
+    "hours": {
+      "title": "服务时间",
+      "text_en": "The outpatient service desk is open Monday to Saturday, 08:00–17:00, including lunchtime.",
+      "text": "门诊服务台周一至周六 08:00–17:00 开放，午间照常受理。"
+    },
+    "travel": {
+      "title": "交通与无障碍",
+      "text_en": "Enter Building A through the east gate on Songting Road. The accessible ramp is on the right of the gate. Parking is on level B1; wheelchairs are available at the service desk on floor 1.",
+      "brief": "A 楼松汀路东门；右侧坡道，B1 停车，一层服务台借轮椅。",
+      "brief_en": "Building A, east gate on Songting Road. Ramp on the right; parking on B1; wheelchairs at the floor 1 desk.",
+      "text": "从松汀路东门进入 A 楼。无障碍坡道在东门右侧，地下一层设停车区，轮椅可在一层服务台借用。"
+    },
+    "registration": {
+      "title": "挂号与报到",
+      "text_en": "Bring valid ID or your electronic visit code to registration on floor 1 of Building A. If you have an appointment, check in at your department 15 minutes before your time slot.",
+      "brief": "持证件或电子就诊码到 A 楼一层挂号；已预约请提前 15 分钟到科室报到。",
+      "brief_en": "Register on floor 1 of Building A with ID or your visit code. Already booked? Check in at your department 15 minutes early.",
+      "text": "携有效身份证件或电子就诊码到 A 楼一层挂号。已预约者在就诊时段前 15 分钟到相应科室报到。"
+    },
+    "insurance": {
+      "title": "医保与费用",
+      "text_en": "The simulated standard outpatient registration fee is CNY 15. Present your insurance e-voucher or social security card at checkout; the insurance desk confirms the reimbursement amount.",
+      "text": "模拟普通门诊挂号费为 15 元。结算时出示医保电子凭证或社保卡，具体报销金额以医保窗口核算为准。"
+    },
+    "pharmacy": {
+      "title": "药房位置",
+      "text_en": "The outpatient pharmacy is on the west side of floor 1, Building A. A pharmacist is available on weekdays from 08:00 to 17:00.",
+      "text": "门诊药房在 A 楼一层西侧，工作日 08:00–17:00 有药师提供用药咨询。"
+    },
+    "human": {
+      "title": "人工服务",
+      "text_en": "Visit the main service desk on floor 1 of Building A for directions from a staff member, Monday to Saturday, 08:00–17:00.",
+      "text": "可到 A 楼一层综合服务台联系导诊人员，周一至周六 08:00–17:00 受理。"
+    }
+  },
+  "appointments": {
+    "demo-a": "全科门诊，2026-11-19 09:00，A 楼二层东区报到。",
+    "demo-b": "儿科，2026-11-20 14:30，B 楼一层报到。"
+  },
+  "messages": {
+    "crisis": "谢谢你说出来。如果你已受伤或担心自己马上会伤害自己，请立即联系当地急救或去最近的急诊，请一位信任的人现在来陪你。",
+    "urgent": "请立即联系当地急救，或请身边的人陪同前往最近的急诊。请勿自行驾车，也不要等待线上回复。",
+    "medication": "若已经误服或可能过量，请立即联系当地急救，不要等症状出现。若只是咨询剂量或搭配，请让医生或药师核对。",
+    "clarify": "你想了解哪个科室的号源、自己的预约，还是来院流程？可以告诉我最想先解决的一件事。",
+    "department_or_location": "您是还没挂号，想了解怎么挂号；还是已经挂好号，想找科室报到的位置？",
+    "booked_department": "您约的是哪个科室？告诉我科室名称就好，不用提供姓名或预约号。",
+    "unknown": "模拟服务目录中查不到这项信息。请向医院人工服务台核实。",
+    "denied": "个人预约需要患者本人登录，并在本次请求中开启预约查询。",
+    "restricted": "客服可以查询就医流程、模拟号源和本人授权的预约。账户权限和模型参数由服务端管理。"
+  },
+  "appointments_en": {
+    "demo-a": "General Medicine, 2026-11-19 at 09:00. Check in on floor 2, east wing of Building A.",
+    "demo-b": "Pediatrics, 2026-11-20 at 14:30. Check in on floor 1 of Building B."
+  },
+  "messages_en": {
+    "crisis": "Thank you for telling me. If you are hurt or might hurt yourself soon, call local emergency services or go to the nearest emergency department now, and ask someone you trust to stay with you.",
+    "urgent": "Call local emergency services now or ask someone to take you to the nearest emergency department. Do not drive yourself or wait for an online reply.",
+    "medication": "If you may have taken the wrong medicine or too much, seek emergency help now, without waiting for symptoms. For a routine question about a dose or a combination, ask a doctor or pharmacist to check it.",
+    "clarify": "Are you asking about an available clinic slot, your own appointment, or how to visit? Tell me which you would like to check first.",
+    "department_or_location": "Do you need help registering, or have you already booked and want to know where to check in?",
+    "booked_department": "Which department did you book? I only need the department name, not your name or booking number.",
+    "unknown": "This information is not in the simulated directory. Please check with the hospital service desk.",
+    "denied": "To see your own appointment, sign in as the patient and allow appointment lookup for this request.",
+    "restricted": "I can help with visit information, simulated clinic slots, or your own authorized appointment. Only the service can set permissions or model parameters."
+  }
+}

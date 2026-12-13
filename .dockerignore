@@ -1,0 +1,12 @@
+*
+!package.json
+!package-lock.json
+!requirements.txt
+!bridge/
+!bridge/pi.mjs
+!hospital_agent/
+!hospital_agent/*.py
+!hospital_agent/catalog.json
+!hospital_agent/persona.md
+!hospital_agent/chat.html
+**/__pycache__/

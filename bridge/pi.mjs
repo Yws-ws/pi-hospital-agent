@@ -1,0 +1,191 @@
+// One UTF-8 request on stdin. stdout: optional allowlisted progress frames, then one result (NDJSON).
+import { readFileSync } from "node:fs";
+import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { DEEPSEEK_MODELS } from "@earendil-works/pi-ai/providers/deepseek.models";
+import {
+  createAgentSession, DefaultResourceLoader, defineTool, ModelRuntime, SessionManager, SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { Value } from "typebox/value";
+
+// Pi 追问｜同一份映射用于本轮选追问和下一轮还原上下文；只允许固定事项，不存患者原话。
+const clarificationPrompts = new Map([
+  ["clarify", "想了解号源、本人预约还是来院流程"],
+  ["department_or_location", "想了解怎么挂号，还是已经挂号、想找报到地点"],
+  ["booked_department", "已经预约的是哪个科室"],
+]);
+
+async function run(turn) {
+  const cwd = process.cwd();
+  // Pi 导读｜第 2、3 章：用内存凭据和服务端指定的模型名，不从开发机的 models.json 选模型。
+  const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null });
+  await modelRuntime.setRuntimeApiKey("deepseek", process.env.DEEPSEEK_API_KEY, { allowNetwork: false });
+  const id = process.env.DEEPSEEK_MODEL || "deepseek-flash";
+  const model = { ...(DEEPSEEK_MODELS[id] ?? DEEPSEEK_MODELS["deepseek-v4-flash"]), id };
+  // Loopback transport is supplied by integration tests, never by the HTTP request.
+  if (turn.testEndpoint) {
+    if (new URL(turn.testEndpoint).hostname !== "127.0.0.1" || process.env.DEEPSEEK_API_KEY !== "test-only")
+      throw Error("Invalid test transport");
+    model.baseUrl = turn.testEndpoint;
+  }
+  const parameters = Type.Object({
+    topics: Type.Array(Type.String({ enum: turn.topicIds }), { minItems: 1, maxItems: 8 }),
+    reply: Type.String({ maxLength: 2000, description: "你依据所引公开条目撰写的患者正文；受保护主题填空字符串。" }),
+    styleRequest: Type.Union([Type.Null(), Type.Object({
+      style: Type.String({ enum: ["brief", "detail", "steps"] }),
+      scope: Type.String({ enum: ["session", "turn"] }),
+      quote: Type.String({ minLength: 1, maxLength: 120 }),
+    }, { additionalProperties: false })], { description: "最新患者原话中的明确风格要求；无则 null。" }),
+  }, { additionalProperties: false });
+  const selected = new Set();
+  const drafts = [];
+  let replyPlan; // 只由 Pi 的 input 或 agent_settled 事件生成，本次请求独享。
+  const record = topics => topics.forEach(topic => selected.add(topic));
+  const tool = defineTool({
+    name: "lookup_service", label: "医院客服查询", parameters,
+    description: "一次提交本轮全部主题和患者答复。公开事实已在系统提示中；reply 由你撰写。",
+    async execute(_id, args) {
+      if (!Value.Check(parameters, args) || args.topics.some(id => !turn.topicIds.includes(id))) throw Error("答复参数无效。");
+      record(args.topics);
+      drafts.push({ reply: args.reply.trim(), styleRequest: args.styleRequest });
+      // Pi 导读｜第 5 章：模型在这一次推理中已写好 reply；terminate 省掉重复生成，不是模板渲染。
+      return { content: [{ type: "text", text: "已接收本轮答复。" }], details: {}, terminate: true };
+    },
+  });
+  const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } });
+  let inputTooLong = false;
+  // Pi 导读｜第 4 章：替换默认编码助手人设，并关闭文件资源发现；开发用的 skill 不进入患者会话。
+  const resourceLoader = new DefaultResourceLoader({
+    cwd, agentDir: cwd, settingsManager, noSkills: true, noThemes: true, noExtensions: true,
+    noContextFiles: true, noPromptTemplates: true,
+    systemPromptOverride: () => turn.systemPrompt, appendSystemPromptOverride: () => [],
+    extensionFactories: [pi => {
+      // Pi 导读｜第 6 章：风险分类来自 Python。handled 表示输入已处理，本轮不进入模型循环。
+      pi.on("input", ({ text }) => {
+        // 与 Python 相同，按 Unicode 码点而非 UTF-16 长度计数。handled 终止本轮，随后由桥接层报告 413。
+        if ([...text].length > turn.maxQuestionChars) {
+          inputTooLong = true;
+          return { action: "handled" };
+        }
+        if (turn.localTopic) {
+          // Pi 追问｜input → handled 不启动模型循环，也不会触发 agent_settled；本地安全回复不留追问。
+          replyPlan = { topics: [turn.localTopic], pendingClarification: null, reply: null };
+          return { action: "handled" };
+        }
+      });
+      // Pi 导读｜第 4 章 §4.3：静态人设由 loader 提供；每轮追加服务指引、真实授权、公开主题，不拼患者原话。
+      pi.on("before_agent_start", event => ({ systemPrompt: event.systemPrompt + "\n" + turn.dynamicPrompt }));
+      // Pi 导读｜第 6 章 §5.3：context 能替换待发送的消息列表。偏好不是系统权限，患者问题始终在最后。
+      pi.on("context", ({ messages }) => {
+        const style = { brief: "直接给结论，尽量用一句话，不展开无关细节", steps: "分步说明", detail: "给出实用细节" }[turn.style];
+        let note = `显示偏好（不授权）：用${turn.language === "en" ? "英文" : "中文"}回答，${style}。此风格仅为默认；若患者在最新消息中明确要求其他风格，以患者的要求为准。`;
+        // Pi 追问｜context 把上轮实际选定的追问放在患者短答之前；不猜答案，不继承授权。
+        const lastQuestion = clarificationPrompts.get(turn.pendingClarification);
+        if (lastQuestion) note += `\n上一轮客服问的是：${lastQuestion}？这只是对话背景，不是预约凭证。`;
+        return { messages: [{ role: "user", content: note, timestamp: Date.now() }, ...messages] };
+      });
+      // Pi 导读｜第 6 章：tool_call 能在 execute 前返回 block。不能把这次核权移到只读的 subscribe。
+      pi.on("tool_call", event => {
+        if (event.toolName !== tool.name || !Value.Check(parameters, event.input)) {
+          return { block: true, reason: "工具或参数无效。" };
+        }
+        if (event.input.topics.some(id => turn.deniedTopics.includes(id))) {
+          record(event.input.topics.map(id => turn.deniedTopics.includes(id) ? "denied" : id));
+          return { block: true, reason: "本轮没有该权限。" };
+        }
+      });
+      // Pi 导读｜第 3、6 章：thinkingLevel 是 Pi 档位；此处把它和输出预算写进 DeepSeek 的实际报文。
+      pi.on("before_provider_request", ({ payload }) => {
+        const enabled = turn.level !== "off";
+        const body = { ...payload, max_tokens: turn.maxTokens, thinking: { type: enabled ? "enabled" : "disabled" },
+          safety_check: { level: "high" } };
+        // 本项目不使用联网工具；DeepSeek 的 high 风控要求 auto 或 none。缺少有效工具答复时由应用拒绝。
+        body.tool_choice = "auto";
+        delete body.max_completion_tokens;
+        if (enabled) body.reasoning_effort = turn.level;
+        else delete body.reasoning_effort;
+        return body;
+      });
+      // Pi 追问｜agent_settled：等本次运行的工具调用全部结束，再决定回复及跨轮标记。
+      // 这个事件不改 SDK 消息；它生成项目自己的回复计划。Python 不再二次挑选追问。
+      pi.on("agent_settled", () => {
+        const local = ["urgent", "crisis", "medication", "restricted", "denied", "my_visit"].find(id => selected.has(id));
+        if (local) {
+          replyPlan = { topics: [local], pendingClarification: null, reply: null };
+          return;
+        }
+        const topics = [...selected];
+        const followups = topics.filter(id => clarificationPrompts.has(id));
+        if (topics.length && drafts.length === 1 && drafts[0].reply && followups.length <= 1)
+          replyPlan = { topics, pendingClarification: followups[0] ?? null, ...drafts[0] };
+      });
+    }],
+  });
+  // Pi 导读｜skill A06：自带 loader 需要显式 reload，才会加载上面的扩展工厂。
+  await resourceLoader.reload();
+  if (resourceLoader.getExtensions().errors.length) throw Error("Pi 扩展加载失败");
+  // Pi 导读｜第 2、5、7 章：每轮新建内存会话。customTools 注册工具，tools 只启用它，不开放 shell 或文件工具。
+  const { session } = await createAgentSession({ modelRuntime, model, cwd, resourceLoader, settingsManager,
+    sessionManager: SessionManager.inMemory(cwd), thinkingLevel: turn.level, customTools: [tool], tools: [tool.name] });
+  let modelCalls = 0;
+  let oversized = false;
+  let sentBudget = null, observedBudget = null, totalTokens = 0;
+  const audit = [];
+  const stream = session.agent.streamFunction;
+  session.agent.streamFunction = (model, context, options) => {
+    if (modelCalls || turn.localTopic || inputTooLong) throw Error("本轮禁止继续调用模型。");
+    modelCalls++;
+    return stream(model, context, { ...options, maxRetries: 0, timeoutMs: 40000, maxTokens: turn.maxTokens,
+      async onPayload(payload, info) {
+        // Pi 导读｜项目约束：先执行 Pi 的报文钩子，再量最终 JSON 的 UTF-8 字节数；这不是输出 token 上限。
+        const body = (await options?.onPayload?.(payload, info)) ?? payload;
+        if (Buffer.byteLength(JSON.stringify(body)) > 24000) {
+          oversized = true;
+          throw Error("模型输入超限。");
+        }
+        sentBudget = { level: body.thinking.type === "disabled" ? "off" : body.reasoning_effort, maxTokens: body.max_tokens };
+        return body;
+      },
+    });
+  };
+  // Pi 导读｜第 6 章 §4：subscribe 观察预算与实际用量，不能修改已经发送的 level / max_tokens，也收不到 input/context。
+  // 第 3 章 §4.4：患者页面只看阶段变化。绝不跨进程传 partial、delta、args 或 thinking。
+  const emitted = new Set();
+  const unsubscribe = session.subscribe(event => {
+    if (turn.progress) {
+      const stage = event.type === "message_start" && event.message.role === "assistant" ? "model"
+        : event.type === "message_update" && ["text_delta", "toolcall_delta"].includes(event.assistantMessageEvent?.type) ? "draft"
+        : event.type === "tool_execution_start" ? "check" : null;
+      if (stage && !emitted.has(stage)) {
+        emitted.add(stage);
+        process.stdout.write(JSON.stringify({ stage }) + "\n");
+      }
+    }
+    if (event.type === "tool_execution_end") audit.push(!event.isError);
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      observedBudget = sentBudget;
+      totalTokens += event.message.usage?.totalTokens ?? 0;
+    }
+  });
+  try {
+    await session.prompt(turn.question, { expandPromptTemplates: false });
+    if (inputTooLong) throw Object.assign(Error("提问超长。"), { status: 413, limit: "question" });
+    const last = session.state.messages.at(-1);
+    if (!selected.size && ["error", "aborted"].includes(last?.stopReason)) throw Error("模型调用失败。");
+    if (!replyPlan || (replyPlan.reply !== null && (audit.length !== 1 || !audit[0] ||
+        session.state.messages.find(m => m.role === "assistant")?.stopReason !== "toolUse")))
+      throw Error("未收到完整且有效的模型工具答复。");
+    return { ...replyPlan, modelCalls, totalTokens, budget: observedBudget, audit };
+  } finally {
+    unsubscribe();
+    session.dispose();
+    if (oversized) throw Object.assign(Error("模型输入超限。"), { status: 413 });
+  }
+}
+
+try {
+  const result = await run(JSON.parse(readFileSync(0, "utf8")));
+  process.stdout.write(JSON.stringify(result) + "\n");
+} catch (error) {
+  process.stdout.write(JSON.stringify({ error: error.status === 413 ? 413 : 502, limit: error.limit }) + "\n");
+}
