@@ -62,6 +62,8 @@ class TurnBoundaryTests(unittest.TestCase):
 class MockDeepSeek(BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.payloads.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        if before_reply := getattr(self.server, "before_reply", None):
+            before_reply(len(self.server.payloads))
         next_reply = self.server.reply
         if next_reply is None:
             self.send_error(503)

@@ -1,107 +1,180 @@
-"""ASGI stream + concurrent authenticated POSTs, no real model or patient credentials."""
+"""Exercise the patient HTTP endpoints, real Pi session, and a gated loopback model."""
 import asyncio
 import json
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 
-from hospital_agent.live import LiveRun
-from hospital_agent.bridge import ServiceError
+from hospital_agent.bridge import run_pi
 from hospital_agent.server import create_app
-from test_hospital import ACCOUNTS, MESSAGES, post
+from test_hospital import ACCOUNTS, MESSAGES, MockDeepSeek, post
+
+
+class Model(MockDeepSeek):
+    def do_POST(self):
+        try:
+            super().do_POST()
+        except ConnectionError:
+            pass  # The disconnect and safety tests intentionally cancel this request.
 
 
 class RunTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.started, self.resume, self.stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        self.frames, self.turns = [], []
-        self.draft = "已收到补充。"
+        self.started, self.resume = threading.Event(), threading.Event()
+        self.frames = []
+        self.sessions = 0
+        self.first_topics = ["hours"]
+        self.final_topics = ["travel"]
+        self.draft = "从东门坡道进入。"
+        self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+        self.upstream.payloads = []
 
-        async def bridge(turn, key, model, *, on_progress=None):
-            self.turns.append(turn)
-            if len(self.turns) == 1:
-                if on_progress:
-                    on_progress("model")
+        def before_reply(number):
+            if number == 1:
                 self.started.set()
-                try:
-                    await self.resume.wait()
-                finally:
-                    self.stopped.set()
-            local = turn["localTopic"]
-            return {"topics": [local or "hours"], "reply": None if local else (
-                        "不可显示的旧草稿" if len(self.turns) == 1 else self.draft),
-                    "modelCalls": int(not local), "totalTokens": 0, "budget": None, "audit": [],
-                    "pendingClarification": None}
+                self.resume.wait(30)
+            self.upstream.reply = [self.first_topics if number == 1 else self.final_topics]
+            self.upstream.draft = "旧草稿" if number == 1 else self.draft
+
+        self.upstream.before_reply = before_reply
+        thread = threading.Thread(target=self.upstream.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.upstream.server_close)
+        self.addCleanup(self.upstream.shutdown)
+        self.addCleanup(self.resume.set)
+
+        async def bridge(turn, key, model, **options):
+            self.sessions += 1
+            endpoint = f"http://127.0.0.1:{self.upstream.server_port}"
+            return await run_pi(dict(turn, testEndpoint=endpoint), key, model, **options)
 
         self.app = create_app(ACCOUNTS, "test-only", bridge=bridge)
 
     async def start(self):
         self.disconnect = asyncio.Event()
+
         def capture(raw):
             typ, data = raw.decode().strip().split("\n")
-            self.frames.append((typ.removeprefix("event: "), json.loads(data.removeprefix("data: "))))
-        self.task = asyncio.create_task(post(self.app, {"question": "几点开门", "includeMyVisit": True}, who=1,
+            self.frames.append((typ[7:], json.loads(data[6:])))
+
+        self.task = asyncio.create_task(post(self.app, {"question": "门诊几点开门", "includeMyVisit": True}, who=1,
                                             path="/v1/chat/stream", on_body=capture, disconnect=self.disconnect))
         self.addAsyncCleanup(self.close)
-        await asyncio.wait_for(self.started.wait(), 3)
+        self.assertTrue(await asyncio.to_thread(self.started.wait, 25))
         self.path = "/v1/chat/runs/" + self.frames[0][1]["runId"] + "/messages"
 
     async def close(self):
         self.disconnect.set()
-        await asyncio.wait_for(self.task, 3)
+        await asyncio.wait_for(self.task, 10)
 
     async def offer(self, text, who=1):
         return (await post(self.app, {"question": text}, who=who, path=self.path))[0]
 
-    async def test_fifo_and_authorization(self):
+    async def test_native_fifo_and_authorization(self):
         await self.start()
         self.assertEqual(await self.offer("其他账户", 2), 404)
-        self.assertEqual(await self.offer("那周六呢"), 202)
-        self.assertEqual(await self.offer("只说重点"), 202)
+        for text in ("我坐轮椅", "请说重点"):
+            self.assertEqual(await self.offer(text), 202)
         self.resume.set()
-        await asyncio.wait_for(self.task, 3)
-        self.assertEqual([x["question"] for x in self.turns], ["几点开门", "几点开门\n那周六呢\n只说重点"])
-        self.assertEqual(self.turns[-1]["deniedTopics"], ["my_visit"])
-        self.assertEqual(self.frames[-1][1]["reply"], self.draft)
-        self.assertEqual(self.frames[-1][1]["runUsage"]["reportedCalls"], 2)
-        self.assertNotIn("不可显示的旧草稿", str(self.frames))
-        self.assertEqual(sum(t == "done" for t,_ in self.frames), 1)
-        self.assertEqual(await self.offer("迟到的消息"), 404)
+        await asyncio.wait_for(self.task, 10)
+        self.assertEqual(self.sessions, 1)
+        first, second = self.upstream.payloads
+        patient = [m["content"][0]["text"] for m in second["messages"] if m["role"] == "user" and isinstance(m["content"], list)]
+        self.assertEqual(patient[-3:], ["门诊几点开门", "我坐轮椅", "请说重点"])
+        self.assertTrue(any(m["role"] == "assistant" for m in second["messages"]))
+        self.assertNotIn("我坐轮椅", str(first))
+        self.assertIn("读取为关闭", second["messages"][0]["content"])
+        self.assertEqual((first["max_tokens"], second["max_tokens"]), (240, 1200))
+        final = self.frames[-1][1]
+        self.assertEqual(final["reply"], self.draft, self.frames)
+        self.assertEqual(final["sources"], ["travel"])
+        self.assertEqual((final["modelCalls"], final["totalTokens"]), (1, 61))
+        self.assertEqual(final["runUsage"], dict(reportedCalls=2, reportedTokens=122, complete=True))
+        self.assertIn("revised", [d.get("stage") for _, d in self.frames])
+        self.assertNotIn("旧草稿", str(self.frames))
+        self.assertEqual(sum(name == "done" for name, _ in self.frames), 1)
+        self.assertEqual(await self.offer("迟到"), 404)
 
     async def test_risk_preempts_without_waiting(self):
         await self.start()
         self.assertEqual(await self.offer("先说停车"), 202)
         self.assertEqual(await self.offer("我已误服药物"), 202)
-        await asyncio.wait_for(self.task, 3)
-        self.assertTrue(self.stopped.is_set())
-        self.assertEqual(self.turns[-1]["question"], "我已误服药物")
+        await asyncio.wait_for(self.task, 10)
+        self.assertEqual(self.sessions, 1)
+        self.assertEqual(len(self.upstream.payloads), 1)
         self.assertEqual(self.frames[-1][1]["reply"], MESSAGES["urgent"])
         self.assertEqual(self.frames[-1][1]["modelCalls"], 0)
         self.assertFalse(self.frames[-1][1]["runUsage"]["complete"])
+
+    async def test_another_supplement_during_second_model_call(self):
+        second_started, finish_second = threading.Event(), threading.Event()
+        before_reply = self.upstream.before_reply
+
+        def pause_second(number):
+            before_reply(number)
+            if number == 2:
+                second_started.set()
+                finish_second.wait(30)
+
+        self.upstream.before_reply = pause_second
+        self.addCleanup(finish_second.set)
+        await self.start()
+        self.assertEqual(await self.offer("我坐轮椅"), 202)
+        self.resume.set()
+        self.assertTrue(await asyncio.to_thread(second_started.wait, 10))
+        self.assertEqual(await self.offer("再说明入口"), 202)
+        finish_second.set()
+        await asyncio.wait_for(self.task, 10)
+        self.assertEqual(self.sessions, 1)
+        first, second, third = self.upstream.payloads
+        self.assertNotIn("再说明入口", str([first, second]))
+        self.assertEqual(third["messages"][-1]["content"][0]["text"], "再说明入口")
+        self.assertEqual(self.frames[-1][1]["runUsage"]["reportedCalls"], 3)
+
+    async def test_model_safety_precedes_queued_steering(self):
+        self.first_topics = ["crisis"]
+        await self.start()
+        self.assertEqual(await self.offer("停车"), 202)
+        self.resume.set()
+        await asyncio.wait_for(self.task, 10)
+        self.assertEqual(len(self.upstream.payloads), 1)
+        self.assertEqual(self.frames[-1][1]["reply"], MESSAGES["crisis"])
+
+    async def test_steering_revokes_private_lookup(self):
+        self.final_topics = ["my_visit"]
+        await self.start()
+        self.assertEqual(await self.offer("我的预约呢"), 202)
+        self.resume.set()
+        await asyncio.wait_for(self.task, 10)
+        self.assertEqual(self.frames[-1][1]["reply"], MESSAGES["denied"])
+        self.assertNotIn("demo-a", str(self.upstream.payloads))
 
     async def test_disconnect_releases_account(self):
         await self.start()
         self.assertEqual(await self.offer("停车"), 202)
         await self.close()
-        self.assertTrue(self.stopped.is_set())
-        self.assertEqual(len(self.turns), 1)
+        self.assertEqual(self.sessions, 1)
         self.assertEqual(await self.offer("过期"), 404)
+        self.resume.set()
         self.assertEqual((await post(self.app, who=1))[0], 200)
 
     async def test_unsafe_final_is_not_a_partial(self):
-        await self.start()
         self.draft = "https://example.invalid"
+        await self.start()
         self.assertEqual(await self.offer("停车"), 202)
         self.resume.set()
-        await asyncio.wait_for(self.task, 3)
+        await asyncio.wait_for(self.task, 10)
         self.assertEqual(self.frames[-1][0], "error")
         self.assertNotIn(self.draft, str(self.frames))
 
-    def test_inbox_bounds(self):
-        run = LiveRun("问题", None, None, None, 10)
-        with self.assertRaises(ServiceError) as e:
-            run.offer("字" * 1200)
-        self.assertEqual(e.exception.status, 413)
-        for i in range(3):
-            run.offer(str(i))
-        with self.assertRaises(ServiceError) as e:
-            run.offer("第四条")
-        self.assertEqual(e.exception.status, 429)
+    async def test_inbox_bounds(self):
+        await self.start()
+        self.assertEqual(await self.offer("字" * 1200), 413)
+        for text in ("停车", "坡道", "我已误"):
+            self.assertEqual(await self.offer(text), 202)
+        self.assertEqual(await self.offer("第四条"), 429)
+        # 风险被拆在两条消息里，即使普通补充配额已满也要立即分流。
+        self.assertEqual(await self.offer("服药物"), 202)
+        await asyncio.wait_for(self.task, 10)
+        self.assertEqual(self.frames[-1][1]["reply"], MESSAGES["urgent"])

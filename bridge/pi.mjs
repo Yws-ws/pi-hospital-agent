@@ -1,5 +1,5 @@
-// One UTF-8 request on stdin. stdout: optional allowlisted progress frames, then one result (NDJSON).
-import { readFileSync } from "node:fs";
+// stdin 首帧建立会话，后续每行投递一次 steer。stdout 回传入队回执、进度、用量和最终结果。
+import { createInterface } from "node:readline";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { DEEPSEEK_MODELS } from "@earendil-works/pi-ai/providers/deepseek.models";
 import {
@@ -15,7 +15,15 @@ const clarificationPrompts = new Map([
   ["booked_department", "已经预约的是哪个科室"],
 ]);
 
-async function run(turn) {
+const writeFrame = frame => process.stdout.write(JSON.stringify(frame) + "\n");
+const safetyTopics = ["urgent", "crisis", "medication"];
+
+async function run(turn, commands, input) {
+  // 这里缓存的是服务端预算和权限。患者消息的排队、消费和顺序由 Pi 管理。
+  const policies = [turn];
+  let revision = 0;
+  let active = turn;
+  let accepting = !turn.localTopic;
   const cwd = process.cwd();
   // Pi 导读｜第 2、3 章：用内存凭据和服务端指定的模型名，不从开发机的 models.json 选模型。
   const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null });
@@ -40,7 +48,13 @@ async function run(turn) {
   const selected = new Set();
   const drafts = [];
   let replyPlan; // 只由 Pi 的 input 或 agent_settled 事件生成，本次请求独享。
-  const record = topics => topics.forEach(topic => selected.add(topic));
+  const record = topics => {
+    topics.forEach(topic => selected.add(topic));
+    if (topics.some(id => safetyTopics.includes(id))) {
+      accepting = false;
+      session.clearQueue(); // 模型发现安全信号时，保留该次结果，普通插话不能覆盖它。
+    }
+  };
   const tool = defineTool({
     name: "lookup_service", label: "医院客服查询", parameters,
     description: "一次提交本轮全部主题和患者答复。公开事实已在系统提示中；reply 由你撰写。",
@@ -52,7 +66,7 @@ async function run(turn) {
       return { content: [{ type: "text", text: "已接收本轮答复。" }], details: {}, terminate: true };
     },
   });
-  const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } });
+  const settingsManager = SettingsManager.inMemory({ steeringMode: "all", retry: { enabled: false }, compaction: { enabled: false } });
   let inputTooLong = false;
   // Pi 导读｜第 4 章：替换默认编码助手人设，并关闭文件资源发现；开发用的 skill 不进入患者会话。
   const resourceLoader = new DefaultResourceLoader({
@@ -77,6 +91,16 @@ async function run(turn) {
       pi.on("before_agent_start", event => ({ systemPrompt: event.systemPrompt + "\n" + turn.dynamicPrompt }));
       // Pi 导读｜第 6 章 §5.3：context 能替换待发送的消息列表。偏好不是系统权限，患者问题始终在最后。
       pi.on("context", ({ messages }) => {
+        // Pi 已将消费的 steer 作为独立 user 消息加入上下文。只在这个边界切换预算、
+        // 清除上一遍候选答复；刚到管道但尚未消费的补充不能改变在途请求。
+        const delivered = messages.filter(m => m.role === "user").length - 1;
+        if (delivered > revision) {
+          revision = delivered;
+          active = policies[revision];
+          selected.clear();
+          drafts.length = audit.length = 0;
+          if (turn.progress) writeFrame({ stage: "revised" });
+        }
         const style = { brief: "直接给结论，尽量用一句话，不展开无关细节", steps: "分步说明", detail: "给出实用细节" }[turn.style];
         let note = `显示偏好（不授权）：用${turn.language === "en" ? "英文" : "中文"}回答，${style}。此风格仅为默认；若患者在最新消息中明确要求其他风格，以患者的要求为准。`;
         // Pi 追问｜context 把上轮实际选定的追问放在患者短答之前；不猜答案，不继承授权。
@@ -89,20 +113,21 @@ async function run(turn) {
         if (event.toolName !== tool.name || !Value.Check(parameters, event.input)) {
           return { block: true, reason: "工具或参数无效。" };
         }
-        if (event.input.topics.some(id => turn.deniedTopics.includes(id))) {
-          record(event.input.topics.map(id => turn.deniedTopics.includes(id) ? "denied" : id));
+        const denied = policies.at(-1).deniedTopics; // 一旦患者补充，立即收回首问的个人预约授权。
+        if (event.input.topics.some(id => denied.includes(id))) {
+          record(event.input.topics.map(id => denied.includes(id) ? "denied" : id));
           return { block: true, reason: "本轮没有该权限。" };
         }
       });
       // Pi 导读｜第 3、6 章：thinkingLevel 是 Pi 档位；此处把它和输出预算写进 DeepSeek 的实际报文。
       pi.on("before_provider_request", ({ payload }) => {
-        const enabled = turn.level !== "off";
-        const body = { ...payload, max_tokens: turn.maxTokens, thinking: { type: enabled ? "enabled" : "disabled" },
+        const enabled = active.level !== "off";
+        const body = { ...payload, max_tokens: active.maxTokens, thinking: { type: enabled ? "enabled" : "disabled" },
           safety_check: { level: "high" } };
         // 本项目不使用联网工具；DeepSeek 的 high 风控要求 auto 或 none。缺少有效工具答复时由应用拒绝。
         body.tool_choice = "auto";
         delete body.max_completion_tokens;
-        if (enabled) body.reasoning_effort = turn.level;
+        if (enabled) body.reasoning_effort = active.level;
         else delete body.reasoning_effort;
         return body;
       });
@@ -127,15 +152,17 @@ async function run(turn) {
   // Pi 导读｜第 2、5、7 章：每轮新建内存会话。customTools 注册工具，tools 只启用它，不开放 shell 或文件工具。
   const { session } = await createAgentSession({ modelRuntime, model, cwd, resourceLoader, settingsManager,
     sessionManager: SessionManager.inMemory(cwd), thinkingLevel: turn.level, customTools: [tool], tools: [tool.name] });
-  let modelCalls = 0;
+  let calledRevision = -1;
   let oversized = false;
   let sentBudget = null, observedBudget = null, totalTokens = 0;
   const audit = [];
   const stream = session.agent.streamFunction;
   session.agent.streamFunction = (model, context, options) => {
-    if (modelCalls || turn.localTopic || inputTooLong) throw Error("本轮禁止继续调用模型。");
-    modelCalls++;
-    return stream(model, context, { ...options, maxRetries: 0, timeoutMs: 40000, maxTokens: turn.maxTokens,
+    if (calledRevision === revision || turn.localTopic || inputTooLong) throw Error("本轮禁止继续调用模型。");
+    calledRevision = revision;
+    // before_agent_start 对一次 prompt 只触发一次；steer 后在这次出站快照换上重新核权的提示词。
+    if (revision) context = { ...context, systemPrompt: turn.systemPrompt + "\n" + active.dynamicPrompt };
+    return stream(model, context, { ...options, maxRetries: 0, timeoutMs: 40000, maxTokens: active.maxTokens,
       async onPayload(payload, info) {
         // Pi 导读｜项目约束：先执行 Pi 的报文钩子，再量最终 JSON 的 UTF-8 字节数；这不是输出 token 上限。
         const body = (await options?.onPayload?.(payload, info)) ?? payload;
@@ -152,6 +179,8 @@ async function run(turn) {
   // 第 3 章 §4.4：患者页面只看阶段变化。绝不跨进程传 partial、delta、args 或 thinking。
   const emitted = new Set();
   const unsubscribe = session.subscribe(event => {
+    // 最后一个 turn 即将退出时封口。已退出的 Pi 循环不会主动消费新 steer。
+    if (event.type === "turn_end" && revision === policies.length - 1) accepting = false;
     if (turn.progress) {
       const stage = event.type === "message_start" && event.message.role === "assistant" ? "model"
         : event.type === "message_update" && ["text_delta", "toolcall_delta"].includes(event.assistantMessageEvent?.type) ? "draft"
@@ -164,19 +193,46 @@ async function run(turn) {
     if (event.type === "tool_execution_end") audit.push(!event.isError);
     if (event.type === "message_end" && event.message.role === "assistant") {
       observedBudget = sentBudget;
-      totalTokens += event.message.usage?.totalTokens ?? 0;
+      if (!["error", "aborted"].includes(event.message.stopReason)) {
+        totalTokens = event.message.usage?.totalTokens ?? 0;
+        if (turn.steering) writeFrame({ used: totalTokens });
+      }
     }
+  });
+  let inputError;
+  async function receiveSteering() {
+    for await (const line of commands) {
+      if (!accepting) { writeFrame({ accepted: false }); continue; }
+      const { text, policy } = JSON.parse(line);
+      // 教材第 3 章 / skill F05：只 prompt 首问。steer 把补充交给同一个
+      // AgentSession。Pi 在调用之间取出队列；all 模式一次消费已到达的补充。
+      // steer 不经过 input 钩子，Python 已核对长度、风险和本轮权限。
+      policies.push(policy);
+      session.setThinkingLevel(policy.level);
+      await session.steer(text);
+      writeFrame({ accepted: true });
+    }
+  }
+  const reader = receiveSteering().catch(error => {
+    inputError = error;
+    if (accepting) return session.abort();
   });
   try {
     await session.prompt(turn.question, { expandPromptTemplates: false });
+    accepting = false;
+    if (inputError) throw inputError;
     if (inputTooLong) throw Object.assign(Error("提问超长。"), { status: 413, limit: "question" });
     const last = session.state.messages.at(-1);
     if (!selected.size && ["error", "aborted"].includes(last?.stopReason)) throw Error("模型调用失败。");
     if (!replyPlan || (replyPlan.reply !== null && (audit.length !== 1 || !audit[0] ||
-        session.state.messages.find(m => m.role === "assistant")?.stopReason !== "toolUse")))
+        session.state.messages.findLast(m => m.role === "assistant")?.stopReason !== "toolUse")))
       throw Error("未收到完整且有效的模型工具答复。");
-    return { ...replyPlan, modelCalls, totalTokens, budget: observedBudget, audit };
+    return { ...replyPlan, revision, modelCalls: Number(calledRevision >= 0), totalTokens, budget: observedBudget, audit };
   } finally {
+    accepting = false;
+    input.close();
+    process.stdin.destroy();
+    await reader;
     unsubscribe();
     session.dispose();
     if (oversized) throw Object.assign(Error("模型输入超限。"), { status: 413 });
@@ -184,8 +240,12 @@ async function run(turn) {
 }
 
 try {
-  const result = await run(JSON.parse(readFileSync(0, "utf8")));
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const lines = input[Symbol.asyncIterator]();
+  const first = await lines.next();
+  const result = await run(JSON.parse(first.value), lines, input);
   process.stdout.write(JSON.stringify(result) + "\n");
 } catch (error) {
+  process.stdin.destroy();
   process.stdout.write(JSON.stringify({ error: error.status === 413 ? 413 : 502, limit: error.limit }) + "\n");
 }

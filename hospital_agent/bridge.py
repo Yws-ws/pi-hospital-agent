@@ -1,4 +1,4 @@
-"""Run a single Pi turn and reap its process even if the HTTP task is cancelled."""
+"""One Pi session per request. Streaming requests keep stdin open for steering."""
 import asyncio
 import json
 import os
@@ -16,12 +16,57 @@ class ServiceError(Exception):
         super().__init__(message)
 
 
-async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None):
+class PiInput:
+    """One in-flight pipe acknowledgement. Only the Pi SDK owns the message queue."""
+
+    def __init__(self, turn):
+        self.turns = [turn]
+        self.ready = asyncio.Event()
+        self.writer = self.receipt = self.proposed = None
+        self.closed = False
+        self.calls = self.tokens = 0
+
+    def close(self):
+        self.closed = True
+        self.writer = None
+        self.ready.set()
+        if self.receipt and not self.receipt.done():
+            self.receipt.set_result(False)
+
+    async def steer(self, text, policy):
+        await self.ready.wait()
+        if self.writer is None:
+            raise ServiceError(409, "本次答复已封口，请另起一轮。")
+        self.proposed = policy
+        self.receipt = asyncio.get_running_loop().create_future()
+        frame = {k: policy[k] for k in ("dynamicPrompt", "level", "maxTokens", "deniedTopics")}
+        try:
+            self.writer.write((json.dumps(dict(text=text, policy=frame), ensure_ascii=False) + "\n").encode())
+            await self.writer.drain()
+            if await asyncio.shield(self.receipt):
+                return
+        except asyncio.CancelledError:
+            # 命令已写入；持有发送锁直到收到回执或会话结束，避免下一次 POST 取错回执。
+            await asyncio.shield(self.receipt)
+            raise
+        except (OSError, RuntimeError):
+            self.close()
+        raise ServiceError(409, "本次答复已封口，请另起一轮。")
+
+    def acknowledge(self, accepted):
+        if self.receipt is None or self.receipt.done() or type(accepted) is not bool:
+            raise ValueError("Unexpected steering acknowledgement")
+        if accepted:
+            self.turns.append(self.proposed)
+        self.receipt.set_result(accepted)
+
+
+async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None, steering=None):
     # Do not give the SDK the hospital account table (or unrelated host credentials).
     env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE",
                                        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS") if k in os.environ}
     env.update(DEEPSEEK_API_KEY=key, DEEPSEEK_MODEL=model)
-    # Pi 导读｜第 2、7 章：这是本项目的单轮 JSON 协议，不是 Pi CLI 的 RPC；子进程直接调用 createAgentSession。
+    # Pi 导读｜第 2、7 章：每次 HTTP 运行只创建一个 Pi 会话，首问和补充共用这条 NDJSON 管道。
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         "node", str(adapter), cwd=ADAPTER.parent.parent, env=env, stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
@@ -29,18 +74,33 @@ async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None):
     proc = None
     try:
         proc = await asyncio.shield(spawn)
-        encoded = (json.dumps(dict(turn, progress=on_progress is not None), ensure_ascii=False) + "\n").encode("utf-8")
+        first = dict(turn, progress=on_progress is not None, steering=steering is not None)
+        encoded = (json.dumps(first, ensure_ascii=False) + "\n").encode("utf-8")
         proc.stdin.write(encoded)
         await proc.stdin.drain()
-        proc.stdin.close()  # Node reads one request through EOF; stdout remains live.
+        if steering is None:
+            proc.stdin.close()
+        else:
+            steering.writer = proc.stdin
+            steering.ready.set()
         data = None
         async for line in proc.stdout:
             frame = json.loads(line)
             if (on_progress is not None and isinstance(frame, dict) and set(frame) == {"stage"}
-                    and frame["stage"] in ("model", "draft", "check") and data is None):
+                    and frame["stage"] in ("model", "draft", "check", "revised") and data is None):
                 on_progress(frame["stage"])
+            elif steering and isinstance(frame, dict) and set(frame) == {"accepted"} and data is None:
+                steering.acknowledge(frame["accepted"])
+            elif steering and isinstance(frame, dict) and set(frame) == {"used"} and data is None:
+                if type(frame["used"]) is not int or frame["used"] < 0:
+                    raise ValueError("Invalid Pi usage")
+                steering.calls += 1
+                steering.tokens += frame["used"]
             elif isinstance(frame, dict) and data is None:
                 data = frame
+                if steering:
+                    steering.close()
+                    proc.stdin.close()
             else:
                 raise ValueError("Invalid Pi frame")
         await proc.wait()
@@ -50,6 +110,13 @@ async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None):
             if data.get("limit") == "question":
                 raise ServiceError(413, "提问超过本轮字符上限。")
             raise ServiceError(413, "模型输入已超出 24,000 字节预算。")
+        if steering and isinstance(data, dict):
+            revision = data.get("revision")
+            if type(revision) is not int or not 0 <= revision < len(steering.turns):
+                raise ValueError("Invalid Pi revision")
+            if revision != len(steering.turns) - 1 and data.get("topics") not in (["urgent"], ["crisis"], ["medication"]):
+                raise ValueError("Pi did not consume accepted steering")
+            turn = steering.turns[revision]
         if (not isinstance(data, dict) or not isinstance(data.get("topics"), list) or not data["topics"]
                 or any(t not in TOPICS for t in data["topics"])
                 or "pendingClarification" not in data or (data["pendingClarification"] is not None
@@ -72,6 +139,8 @@ async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None):
     except (ValueError, OSError) as exc:
         raise ServiceError(502, "模型服务暂不可用，请稍后重试或联系人工服务台。") from exc
     finally:
+        if steering:
+            steering.close()
         # Cancellation during spawn can race with OS process creation.
         if proc is None and not spawn.cancelled():
             try:

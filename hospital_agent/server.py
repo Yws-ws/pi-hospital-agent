@@ -131,7 +131,7 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
         if not state.live or state.live.id != run_id:
             raise ServiceError(404, "运行不存在或已结束。")
         charge(state)
-        state.live.offer(body.question)
+        await state.live.offer(body.question)
         return {"accepted": True}
 
     @app.post("/v1/chat/stream")
@@ -153,17 +153,20 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
         history = previous.history if previous else []
         patient = accounts[token]
 
-        async def invoke(question, revised=False, progress=None):
+        def prepare(question, revised=False):
             turn = prepare_turn(question, patient is not None and body.includeMyVisit and not revised, style, history, language)
             turn["pendingClarification"] = previous.pending_clarification if previous else None
-            options = {"on_progress": progress} if progress is not None else {}
+            return turn
+
+        async def invoke(turn, progress=None, steering=None):
+            options = {"on_progress": progress, "steering": steering} if steering is not None else {}
             result = await bridge(turn, key, model, **options)
             for ok in result["audit"]:
                 log.info("tool_execution_end requestId=%s ok=%s", request.state.request_id, ok)
             if result["budget"] is not None:
                 log.info("model_budget requestId=%s level=%s max_tokens=%s total_tokens=%s", request.state.request_id,
                          result["budget"]["level"], result["budget"]["maxTokens"], result["totalTokens"])
-            return turn, result
+            return result
 
         def finish(turn, result, revised=False):
             topics = result["topics"]
@@ -191,12 +194,13 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
             state.live = None
             state.busy = False
 
+        turn = prepare(body.question)
         state.busy = True
         if request.url.path.endswith("/stream"):
-            state.live = LiveRun(body.question, invoke, finish, release, deadline)
+            state.live = LiveRun(turn, prepare, invoke, finish, release, deadline)
             return state.live
         try:
-            turn, result = await complete_turn(request, invoke(body.question), deadline)
+            result = await complete_turn(request, invoke(turn), deadline)
             return JSONResponse(finish(turn, result), headers={"Cache-Control": "no-store"})
         finally:
             release()

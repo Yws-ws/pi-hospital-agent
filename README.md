@@ -72,12 +72,12 @@ flowchart TD
 | --- | --- | --- |
 | [hospital_agent/__main__.py](hospital_agent/__main__.py) | Python 的 `init / serve / ask` 入口，管理配置、启动 Uvicorn、通过 HTTP 提问 | 第 1、7 章，应用启动和服务化 |
 | [hospital_agent/server.py](hospital_agent/server.py) | FastAPI 鉴权，流式读取并限制请求体，检查字段、并发与频率，管理会话摘要和断连取消 | 第 7 章，Web 与 Agent 生命周期 |
-| [hospital_agent/live.py](hospital_agent/live.py) · [chat.html](hospital_agent/chat.html) | 宿主循环接收运行中补充，合并后重算本轮策略；SSE 只更新同一条助手消息 | 源码学习第 3 章 §4.3/4.4，运行队列与流式更新 |
+| [hospital_agent/live.py](hospital_agent/live.py) · [chat.html](hospital_agent/chat.html) | 接收同一账户的插话，检查风险和权限，发送给当前 Pi 会话；用 SSE 更新同一条助手消息 | 第 3 章 §4.3/4.4，网页投递与进度展示 |
 | [hospital_agent/policy.py](hospital_agent/policy.py) | 风险识别、推理分档、静态和动态权限、偏好、近期主题、查权取数及排版 | 第 4–6 章，为 `systemPromptOverride`、`input`、`tool_call` 提供策略 |
 | [hospital_agent/persona.md](hospital_agent/persona.md) | 固定的人设、工具边界、危机优先级，服务启动时读取 | 第 4 章 §4.3，`systemPromptOverride` 的静态底稿 |
 | [hospital_agent/catalog.json](hospital_agent/catalog.json) | 公开目录供模型写答复；预约记录和安全话术只由 Python 读取 | 第 5 章，医院工具使用的本地资料 |
-| [hospital_agent/bridge.py](hospital_agent/bridge.py) | 创建 Node 子进程，通过标准输入输出交换一轮 JSON，校验结果并回收进程 | 第 2、7 章，Python 和 Pi 的调用边界 |
-| [bridge/pi.mjs](bridge/pi.mjs) | 适配 DeepSeek、建立内存会话、注册答复工具、执行事件监听并回传模型正文和主题 | 第 2–6 章，`ModelRuntime.create/setRuntimeApiKey`、`DefaultResourceLoader.reload`、`createAgentSession`、`SessionManager.inMemory`、`defineTool`、`session.prompt/subscribe/dispose` |
+| [hospital_agent/bridge.py](hospital_agent/bridge.py) | 每次运行创建一个 Node 子进程，流式接口保持 stdin 开放以传送补充，逐行读取回执和结果，最终回收进程 | 第 2、7 章，Python 和 Pi 的调用边界 |
+| [bridge/pi.mjs](bridge/pi.mjs) | 建立 Pi 内存会话，用原生队列接收患者插话，调用 DeepSeek 和医院工具，回传进度与答复 | 第 2–6 章，`createAgentSession`、`SessionManager.inMemory`、`defineTool`、`session.prompt/steer/subscribe/dispose` |
 | [tests/test_hospital.py](tests/test_hospital.py) | 在本机模拟 DeepSeek SSE，验证真实 SDK 出站报文、行为和进程回收 | 第 3–7 章，离线验收 |
 | [Dockerfile](Dockerfile)、[.dockerignore](.dockerignore) | 构建 Python + Node 镜像，配置普通用户和健康检查 | 第 7 章，容器部署 |
 | [requirements.in](requirements.in)、[requirements.txt](requirements.txt)、[package-lock.json](package-lock.json) | Python 直接依赖及锁定版本、Pi 适配器的 npm 锁文件 | 复现本地与容器的依赖安装 |
@@ -131,7 +131,7 @@ flowchart TD
 | “怎么挂号？” | low，低推理 | 600 |
 | “儿科号源、医保和停车分别怎么安排？” | high，高推理 | 1,200 |
 
-每轮先按主题和流程词在本地选档，最多向上游提交一次生成请求。输出预算包含模型思考和工具参数。响应的 `totalTokens` 是上游报告的整轮用量，包含输入，通常比单次输出上限大。默认模型为 `deepseek-flash`，可通过部署环境的 `DEEPSEEK_MODEL` 指定兼容模型。[DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)
+每次模型调用前，服务按已纳入的患者需求选档。普通首问最多调用模型一次；运行中每消费一批补充，最多再调用一次。输出预算包含模型思考和工具参数。`totalTokens` 含最终一次调用的输入和输出，SSE 的 `runUsage` 汇总本次运行。默认模型为 `deepseek-flash`，可通过部署环境的 `DEEPSEEK_MODEL` 指定兼容模型。[DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)
 
 当前采用**结构化主题摘要**。每个账户保留一个 30 分钟有效的会话：最近四个公开主题、显示偏好，另加一个可空的 `pending_clarification`。例如客服问“想挂号还是找报到位置？”，Python 只记 `department_or_location`；同会话再说“已经挂好了”时，Pi 的 `context` 把上轮问的事项放在这句之前。没有科室名就追问科室，不能从“孩子”猜测儿科。成功回复不是追问时标记清空；新会话或过期不会继承。每轮重建 Pi 内存会话，关闭自动摘要；不重放患者原话、预约结果或授权，不增加模型调用。
 
@@ -141,19 +141,19 @@ flowchart TD
 
 ### 在运行中插话、实时看同一条答复
 
-只想看 Pi 自身怎样处理 pending？运行 `node examples/native-steering.mjs`。这个[离线问路例子](examples/native-steering.mjs)只调用一次 `session.prompt`；第一遍进行时用 `session.steer` 投递轮椅需求，再断言第二遍读到了补充。它不启动网站，也不替换下文的 Python 运行循环。原生 steering 保留同一 Pi 会话；本项目的 Web 层还负责按账户隔离、风险分流、重新核权和只展示通过检查的最终答案。
+网页和[离线问路例子](examples/native-steering.mjs)都使用原生 Pi steering。每次运行只对首问调用一次 `session.prompt()`。患者中途说“我坐轮椅”时，[Pi 适配器的 `receiveSteering()`](bridge/pi.mjs) 在同一会话执行 `await session.steer(text)`。[HTTP 集成测试](tests/test_live_run.py)检查第二次模型请求实际收到的独立用户消息、预算和预约权限。单看 SDK 的用法可运行 `node examples/native-steering.mjs`。
 
 运行 `python -m hospital_agent serve` 后，用浏览器打开 [本地客服页](http://127.0.0.1:3100/)，输入医院的**账户令牌**（不是 DeepSeek 密钥）。例如先发“怎么到门诊？”，趁按钮显示“补充本次提问”再发“我推轮椅，从哪边进？”。浏览器里的令牌不进 URL、不存浏览器持久存储。原有 JSON 客户端继续使用 `/v1/chat`。
 
 | 什么时候 | 项目实际执行什么 |
 | --- | --- |
 | 首问进入 | `POST /v1/chat/stream` 使用与普通接口相同的鉴权和输入模型，返回 SSE。首帧 `start` 给出临时 `runId`；页面为这次运行创建一条助手消息。 |
-| 模型运行时补充 | 同一账户 `POST /v1/chat/runs/{runId}/messages`，JSON 只允许 `{"question":"补充内容"}`。202 表示已接收，不是答复已完成。其他账户/已释放的运行返回 404；封口但尚未释放返回 409。 |
-| 到达下一次模型调用的边界 | [LiveRun.offer / loop](hospital_agent/live.py) 按顺序取走当前积压的一批，用换行把它们附到本次原话后，再按合并后的输入计算风险、权限和预算。已有普通草稿不显示、不写会话摘要。补充不能继承首问的个人预约同意，需要查预约时另发一轮并显式授权。 |
-| 命中风险 | 新到的本地风险信号清空普通积压、取消旧子任务，单独走原有 Pi 输入钩子和本地话术。若仅在模型结果中识别出医疗安全主题，也优先于待处理的普通补充。已发出的旧模型调用可能产生费用。 |
+| 模型运行时补充 | 同一账户向 `POST /v1/chat/runs/{runId}/messages` 发送 `{"question":"补充内容"}`。普通补充在 Pi 确认入队后返回 202。其他账户或已释放的运行返回 404，已封口的运行返回 409。 |
+| 到达下一次模型调用的边界 | `steeringMode: "all"` 让 Pi 把已到达的一批补充按顺序作为独立 user 消息送给下一次模型调用。Python 按首问和补充计算新预算，收回首问的一次性预约授权。Pi 的 `context` 钩子在消息实际进入上下文时切换策略，丢弃上一遍的候选答复。 |
+| 命中风险 | 原生 `steer` 不触发 `input` 钩子。Python 检查每条补充以及它与前文的组合；命中本地规则就直接取消在途工作并返回固定话术。模型工具识别出安全主题时，适配器用 `session.clearQueue()` 清空普通补充，保留安全结果。 |
 | 更新页面 | [Pi 适配器](bridge/pi.mjs) 从 `session.subscribe` 观察助手的 `message_start`、首次文本/工具参数增量和工具开始事件；仅发送固定阶段码。[Python 桥接](hospital_agent/bridge.py) 逐行转交；[页面](hospital_agent/chat.html) 用 `textContent` 原地更新同一个气泡。只有 `done` 带最终正文，`error` 不带草稿。 |
 
-**与教材的对应及差别。** [源码学习第 3 章 §4.3–4.4](https://dg-ai-notes.pages.dev/modules/ch03-agent-loop/) 的 steering 在循环边界消费 pending，并非改写已发送的 LLM 请求。这里在 **Python 宿主**实现这个循环，Pi SDK 0.83.0 仍负责每一遍的推理、工具与事件。没有直接调用 `session.steer()`：现有单次 Pi 会话的工具会 `terminate`，模型预算、输入检查与预约授权又必须对补充重新计算。运行队列只活到本次 HTTP 流结束；它不是跨轮保存“上次客服追问了什么”的 `pendingClarification`。
+**对照教材读代码。** [源码学习第 3 章 §4.3–4.4](https://dg-ai-notes.pages.dev/modules/ch03-agent-loop/) 与 [skill 场景 F05](.agents/skills/dg-piagent/references/scenarios/F05-steer-session.md) 对应同一个时机：已发出的模型请求继续完成，Pi 在调用之间消费 steering 队列。查询工具的 `terminate: true` 结束该次工具处理；队列里有补充时，Pi 仍会开始下一遍。整个运行只创建一个 Pi 会话。`pendingClarification` 另用于跨 HTTP 轮次记住客服上次问的是哪件事。
 
 截图中的“先放空壳、再原地替换”在页面上对应 **一条助手气泡**，而不是每个 token 新增一条消息。本项目的患者正文是工具参数里的 `reply`，不是可直接展示的自由文本。因此流式展示的是**真实进度，不是未经核验的逐字医疗正文**。工具参数、思考、模型草稿都不进入进度帧；公开正文通过服务端检查或受保护分支本地核权后才整体替换。这些检查不是临床或事实准确性的保证。
 
