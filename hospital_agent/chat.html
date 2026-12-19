@@ -6,16 +6,37 @@
 h1{font-size:1.7rem}label{display:block;margin:.7rem 0}input,textarea,button{font:inherit;border-radius:.4rem;padding:.5rem}
 input,textarea{width:100%;border:1px solid #789594}button{background:#125953;color:white;border:0;cursor:pointer}button:disabled{opacity:.55}
 article{white-space:pre-wrap;background:white;border-left:.25rem solid #348477;padding:.7rem 1rem;margin:1rem 0}small{color:#385959}
+#suggestions{display:flex;flex-wrap:wrap;gap:.5rem}#suggestions button{background:#e1f2ed;color:#125953;font-size:.95rem}
 </style>
 <main><h1>松汀医院 · 就医服务</h1><p>虚构医院演示。请勿填写真实病历或身份信息。紧急情况请直接联系当地急救。</p>
 <label>服务访问令牌（不是模型密钥）<input id="token" type="password" autocomplete="off"></label>
 <section id="messages" aria-label="本页对话"></section>
+<nav id="suggestions" aria-label="选择后可编辑的追问"></nav>
 <form id="form"><label>你的问题或补充<textarea id="question" rows="3" required maxlength="2400"></textarea></label>
 <button id="submit">发送问题</button> <small role="status" id="status"></small></form></main>
 <script type="module">
 const el = id => document.getElementById(id);
 let busy = false, run = null, session = null;
-el('token').oninput = () => { session = null; el('messages').replaceChildren(); };
+el('token').oninput = () => { session = null; el('messages').replaceChildren(); el('suggestions').replaceChildren(); };
+function suggestions(data) {
+  if (data.replyMode !== 'model' || !data.sources.length) return;
+  const prompts = [];
+  if (data.sources.includes('pediatrics')) prompts.push('坐轮椅从东门到儿科怎么走？');
+  if (data.sources.includes('travel')) prompts.push('门诊服务台几点开放？');
+  if (data.sources.includes('registration')) prompts.push('挂号费多少，能用医保吗？');
+  if (data.sources.includes('hours')) prompts.push('到院后怎么挂号？');
+  if (session === data.sessionId) prompts.push('回到最开始的问题，能再说一遍吗？');
+  for (const text of prompts) {
+    const button = document.createElement('button');
+    button.type = 'button'; button.textContent = text;
+    button.onclick = () => {
+      const field = el('question');
+      field.setRangeText(text, field.selectionStart, field.selectionEnd, 'end');
+      field.focus();
+    };
+    el('suggestions').append(button);
+  }
+}
 function card(label, text) {
   const block = document.createElement('article'), heading = document.createElement('strong'), content = document.createElement('div');
   heading.textContent = label; content.textContent = text; block.append(heading, content); el('messages').append(block); return content;
@@ -38,7 +59,7 @@ async function readStream(response, bubble) {
         const type = frame[0].slice(7), data = JSON.parse(frame[1].slice(6));
         if (type === 'start') { run = data.runId; el('submit').textContent = '补充本次提问'; el('submit').disabled = false; }
         if (type === 'progress') bubble.textContent = stages[data.stage];
-        if (type === 'done') { terminal = true; session = data.sessionId; bubble.textContent = data.reply; }
+        if (type === 'done') { terminal = true; suggestions(data); session = data.sessionId; bubble.textContent = data.reply; }
         if (type === 'error') throw Error(data.message);
       }
     }
@@ -59,6 +80,7 @@ el('form').onsubmit = async event => {
     return;
   }
   busy=true; el('token').disabled=true; el('submit').disabled=true; el('question').value='';
+  el('suggestions').replaceChildren();
   card('你',question); const bubble = card('医院客服','正在接收问题…');
   try { await readStream(await post('/v1/chat/stream',session ? {question,sessionId:session} : {question}), bubble); }
   catch(e) { bubble.textContent=e.message; }

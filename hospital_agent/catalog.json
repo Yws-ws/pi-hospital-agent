@@ -27,6 +27,11 @@
       "brief_en": "Building A, east gate on Songting Road. Ramp on the right; parking on B1; wheelchairs at the floor 1 desk.",
       "text": "从松汀路东门进入 A 楼。无障碍坡道在东门右侧，地下一层设停车区，轮椅可在一层服务台借用。"
     },
+    "accessible_route": {
+      "title": "东门至儿科无障碍路线",
+      "text_en": "For Pediatrics, take the ramp on the right of the east gate into Building A. Pass the service desk on floor 1, then follow the accessible corridor to the Pediatrics check-in desk on floor 1 of Building B. No stairs are needed.",
+      "text": "去儿科可从东门右侧坡道进入 A 楼。经过一层服务台，沿无障碍连廊直达 B 楼一层儿科报到台，全程无需上下楼。"
+    },
     "registration": {
       "title": "挂号与报到",
       "text_en": "Bring valid ID or your electronic visit code to registration on floor 1 of Building A. If you have an appointment, check in at your department 15 minutes before your time slot.",

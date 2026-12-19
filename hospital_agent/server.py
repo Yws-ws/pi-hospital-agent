@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .bridge import ServiceError, run_pi
-from .history import fold_history, public_exchange
+from .history import first_subject, fold_history, public_exchange, returns_to_first
 from .live import LiveRun
 from .policy import DIRECTORY, LOCAL_TOPICS, MAX_QUESTION_CHARS, local_reply, prepare_turn, public_reply_allowed, resolve_reply_style
 
@@ -39,6 +39,7 @@ class Chat:
     archive: dict
     exchanges: list[dict]
     until: float
+    first_public: dict | None = None
     pending_clarification: str | None = None  # 只记客服问了哪一项，不记患者回答、病情或预约明细。
 
 
@@ -155,15 +156,24 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
         older = previous.archive if previous else {}
         exchanges = previous.exchanges if previous else []
         history = fold_history(older, exchanges)
+        first = previous.first_public if previous else None
         patient = accounts[token]
 
         def prepare(question, revised=False):
+            revisit = returns_to_first(question)
+            target = first if revisit else None
             turn = prepare_turn(question, patient is not None and body.includeMyVisit and not revised, style,
-                                history["answeredPublicTopics"], language)
-            turn["pendingClarification"] = previous.pending_clarification if previous else None
+                                target["topics"] if target else history["answeredPublicTopics"], language, returning=bool(target))
+            if target and not turn["localTopic"]:
+                turn["returnTo"] = target
+                focus = target["focus"] or target["topics"] or [target["askedAbout"]]
+                turn["dynamicPrompt"] += "\n患者要回到首次公开咨询。当前关注：" + "、".join(focus) + "。分支摘要仅供背景。"
+            elif revisit and not first:
+                turn["dynamicPrompt"] += "\n本会话没有可回顾的公开问题，请患者再说明想问的事项。"
+            turn["pendingClarification"] = previous.pending_clarification if previous and not revisit else None
             turn["exchanges"] = exchanges if not turn["localTopic"] else []
             turn["archive"] = older
-            if older.get("askedAbout"):
+            if older.get("askedAbout") and not target:
                 turn["dynamicPrompt"] += "\n已归档的历史追问事项（仅作背景）：" + "、".join(older["askedAbout"])
             return turn
 
@@ -190,18 +200,26 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
                 # 患者原话优先于请求字段和会话默认；只对成功的普通回答采纳风格，不改授权、预算或安全话术。
                 reply_style, saved_style = resolve_reply_style(turn["question"], style, result.get("styleRequest"))
             # 只提交已核验的一轮。Pi 压缩过的旧问答只保留公开主题；失败或断线不会提前丢弃它们。
-            archive = result.get("compactedHistory")
+            archive = result.get("compactedHistory") if mode == "model" else None
             compacted = archive is not None
-            if compacted and archive != history:
+            count = result.get("compactedCount", 0) if mode == "model" else 0
+            if (type(count) is not int or not 0 <= count <= len(exchanges) or compacted != bool(count)
+                    or compacted and archive != fold_history(older, exchanges[:count])):
                 raise ServiceError(502, "历史摘要校验失败。")
             archive = archive if compacted else older
-            recent = [] if compacted else exchanges.copy()
+            recent = exchanges[count:]
+            subject = first
             if mode == "model" and (sources or result["pendingClarification"]):
+                if turn.get("returnTo"):
+                    # 新分支只续写本轮；离开的问答退为有界的公开主题，不能继承授权和待答状态。
+                    archive, recent = history, []
+                if subject is None:
+                    subject = first_subject(turn["question"], sources, result["pendingClarification"])
                 recent.append(public_exchange(turn["question"], reply, sources, language, result["pendingClarification"]))
                 archive = fold_history(archive, recent[:-2])
                 recent = recent[-2:]
             state.chat = Chat(previous.id if previous else str(uuid4()), saved_style, language, archive, recent,
-                              time.monotonic() + 1800, pending_clarification=result["pendingClarification"])
+                              time.monotonic() + 1800, first_public=subject, pending_clarification=result["pendingClarification"])
             return dict(sessionId=state.chat.id, simulated=True, replyMode=mode, replyStyle=reply_style, reply=reply, sources=sources,
                         reasoning="local" if turn["localTopic"] else turn["level"],
                         modelCalls=result["modelCalls"], totalTokens=result["totalTokens"], historyCompacted=compacted)

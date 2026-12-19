@@ -70,7 +70,30 @@ def resolve_reply_style(question, baseline, request):
     return style, style if scope == "session" else baseline
 
 
-def prepare_turn(question, can_read_visit, style, history, language="zh"):
+# 第 8 章：目录索引固定，正文按需取。只用命中结果选择资料，患者原话不进入系统提示。
+SERVICE_HINTS = {
+    "general": "全科|general medicine", "pediatrics": "儿科|p[ae]+diatric", "dental": "口腔|牙科|dent",
+    "pharmacy": "药房|药师|取药|pharmac", "insurance": "医保|费用|报销|多少钱|挂号费|insurance|fee|cost",
+    "registration": "挂号|报到|预约|就诊码|register|registration|appointment|check.in",
+    "travel": "东门|入口|停车|轮椅|无障碍|坡道|交通|问路|怎么走|怎么去|怎么进|服务台在哪|parking|wheelchair|ramp|entrance|get there",
+    "hours": "几点|开门|关门|时间|周[一二三四五六日天]|午间|开放|open|hours|weekend",
+    "human": "人工|导诊|服务台在哪|staff|human",
+}
+
+
+def relevant_services(question, history, returning):
+    matches = [key for key, pattern in SERVICE_HINTS.items() if re.search(pattern, question, re.I)]
+    if (("pediatrics" in matches or "pediatrics" in history[-1:])
+            and re.search("轮椅|无障碍|坡道|连廊|wheelchair|accessible|ramp|corridor", question, re.I)):
+        matches.insert(0, "accessible_route")
+    if returning:
+        matches = [*history, *matches]
+    elif history and (not matches or re.search(r"那里|那边|那个|这边|接下来|\bthere\b", question, re.I)):
+        matches.extend(reversed(history))
+    return list(dict.fromkeys(matches))[:3]
+
+
+def prepare_turn(question, can_read_visit, style, history, language="zh", *, returning=False):
     # Pi 导读｜第 4 章 §4.3：此函数返回本轮的数据，不调用模型。Pi 在 before_agent_start 拼装系统提示，
     # 在 context 注入枚举偏好，在 tool_call 使用 deniedTopics 核权。个性化话术不改变数据权限。
     level, max_tokens = budget(question)
@@ -83,10 +106,13 @@ def prepare_turn(question, can_read_visit, style, history, language="zh"):
     }.get(risk, "普通咨询或问路：只答所问，以目录为准；详略遵从患者最新的明确要求，没有新要求才用默认风格。")
     dynamic = (f"本轮服务指引：{guidance}\n动态权限：本轮服务端授权的本人预约读取为{'开启' if can_read_visit else '关闭'}。"
                f"关闭时选 denied。\n最近的公开查询主题：{'、'.join(history) or '无'}。")
-    # 只向模型提供公开目录的单语正文；预约表、账户标识和令牌绝不加入提示词。
+    # 只把单语公开资料交给 Node 的只读工具。模型首轮可见的仅是预取部分。
     public_facts = {key: entry["text_en" if language == "en" else "text"] for key, entry in DIRECTORY.items()}
-    dynamic += "\n本轮可引用的公开资料（虚构医院）：" + json.dumps(public_facts, ensure_ascii=False)
+    prefetched = [] if risk else relevant_services(question, history, returning)
+    dynamic += "\n本轮可引用的公开资料（虚构医院）：" + json.dumps(
+        {key: public_facts[key] for key in prefetched}, ensure_ascii=False, separators=(",", ":"))
     return dict(question=question, systemPrompt=STATIC_PROMPT, dynamicPrompt=dynamic, topicIds=TOPICS,
+                publicFacts=public_facts, prefetched=prefetched,
                 deniedTopics=[] if can_read_visit else ["my_visit"], localTopic=risk, style=style, language=language,
                 maxQuestionChars=MAX_QUESTION_CHARS, level=level, maxTokens=max_tokens)
 

@@ -32,7 +32,7 @@ npm ci --omit=dev --ignore-scripts
 
 ## 框架设计
 
-例如，患者问“儿科还有号吗，推轮椅从哪里进？”Python 把本轮语言的公开资料和快照时间给 DeepSeek。模型在一次工具调用里选出 `pediatrics`、`travel`，并针对这两个需求写好 `reply`。Python 将通过检查的模型原文返回，不用目录模板替换它。命中误服等本地风险规则时则优先给出安全提示，不调用模型。
+例如，患者问“儿科还有号吗，推轮椅从哪里进？”Python 选出儿科排班、无障碍路线和入口三条资料。模型用 `lookup_service` 提交本次实际引用的主题及 `reply`。患者能得到从东门坡道、经一层服务台到 B 楼报到台的指引，余号须注明模拟快照日期。资料不够时模型可以用 `read_services` 补查一次。命中误服等本地风险规则时则优先给出安全提示，不调用模型。
 
 ```mermaid
 flowchart TD
@@ -40,8 +40,10 @@ flowchart TD
     B --> C[Python 计算风险与本轮权限，启动独立 Node 子进程]
     C --> D{input 风险检查}
     D -->|命中| E[本地安全回复]
-    D -->|通过| F[注入静态权限、本轮授权、偏好和主题摘要]
+    D -->|通过| F[注入本轮权限、偏好、预取资料和筛选后的历史]
     F --> G[按诉求设置 DeepSeek 思考与输出预算]
+    G -->|缺资料且尚未补查| L[read_services 只读公开目录]
+    L -->|整条裁剪后回传| G
     G --> H[模型依据公开资料提交 topics 和患者正文 reply]
     H --> I[tool_call 核权、lookup_service 校验参数]
     I --> J[普通咨询校验模型正文；受保护分支丢弃草稿并在本地处理]
@@ -58,7 +60,7 @@ flowchart TD
 
 | 原稿环节 | 本项目的实现和取舍 |
 | --- | --- |
-| 诉求解析、参数提取 | 一次选择 `topics[]`。Pi 工具 schema 约束字段和枚举，最多 8 个主题。原文中的历史指代由最近的公开查询主题支持。 |
+| 诉求解析、参数提取 | Pi 工具 schema 约束字段和枚举，最多提交 8 个主题。通常从最近两轮理解指代，明确要求回到首问时恢复该主题。 |
 | 急症分支 | 输入规则先处理明确的自伤、误服或急症信号。语义上有风险但规则未命中的问题，模型还可选安全主题。安全主题与普通主题并列时只发送安全回复。 |
 | 咨询与模糊追问 | 流程、费用和交通均有本地条目。资料缺失选 `unknown`，诉求不清选 `clarify`，需要工作人员时选 `human`。 |
 | 科室判断、查号、挂号答复 | 支持全科、儿科和口腔科的模拟余号。明确科室可查号，需临床判断时引导至人工。查号结果标明快照时间，零余号显示约满。 |
@@ -74,7 +76,7 @@ flowchart TD
 | [hospital_agent/server.py](hospital_agent/server.py) | FastAPI 鉴权，流式读取并限制请求体，检查字段、并发与频率，管理会话摘要和断连取消 | 第 7 章，Web 与 Agent 生命周期 |
 | [hospital_agent/live.py](hospital_agent/live.py) · [chat.html](hospital_agent/chat.html) | 接收同一账户的插话，检查风险和权限，发送给当前 Pi 会话；用 SSE 更新同一条助手消息 | 第 3 章 §4.3/4.4，网页投递与进度展示 |
 | [hospital_agent/policy.py](hospital_agent/policy.py) | 风险识别、推理分档、静态和动态权限、偏好、近期主题、查权取数及排版 | 第 4–6 章，为 `systemPromptOverride`、`input`、`tool_call` 提供策略 |
-| [hospital_agent/history.py](hospital_agent/history.py) · [bridge/history.mjs](bridge/history.mjs) | 筛选最近两轮的公开问答片段，恢复至当前 Pi 会话，在预算紧张时生成结构化摘要 | `appendCustomMessageEntry`、`session.compact()`、`pi.on("session_before_compact")`，见 skill G02 |
+| [hospital_agent/history.py](hospital_agent/history.py) · [bridge/history.mjs](bridge/history.mjs) | 筛选公开问答，恢复首问主题，按整轮压缩或切换路径 | 第 8、9 章，`appendMessage`、`appendCustomMessageEntry`、`branchWithSummary`、`session.compact()` 和 skill G02 |
 | [hospital_agent/persona.md](hospital_agent/persona.md) | 固定的人设、工具边界、危机优先级，服务启动时读取 | 第 4 章 §4.3，`systemPromptOverride` 的静态底稿 |
 | [hospital_agent/catalog.json](hospital_agent/catalog.json) | 公开目录供模型写答复；预约记录和安全话术只由 Python 读取 | 第 5 章，医院工具使用的本地资料 |
 | [hospital_agent/bridge.py](hospital_agent/bridge.py) | 每次运行创建一个 Node 子进程，流式接口保持 stdin 开放以传送补充，逐行读取回执和结果，最终回收进程 | 第 2、7 章，Python 和 Pi 的调用边界 |
@@ -88,7 +90,7 @@ flowchart TD
 用 `Ctrl+Shift+F` 搜 **`Pi 导读｜`**，可以跳到源码旁的备注。下面的章节链接指向与项目 skill 相同的教材提交，适配器使用 Pi SDK **0.83.0**。
 
 1. **从一个普通问题开始。** 以“怎么挂号”为例，从 [服务入口](hospital_agent/server.py) 的 `chat` 跟进 [策略](hospital_agent/policy.py) 的 `prepare_turn`：Python 选择 `low / 600`，写入静态禁区和本轮授权。[桥接层](hospital_agent/bridge.py) 的 `run_pi` 传出这轮 JSON；直到 [适配器](bridge/pi.mjs) 的 `createAgentSession` 才真正进入 Pi。对照[第 2 章：会话与运行时][pi-ch2]、[第 3 章：模型接入][pi-ch3]、[第 4 章：系统提示词][pi-ch4]。
-2. **比较两条事件路径。** 本地风险：`input → handled`，直接返回简短安全话术。普通咨询：`before_agent_start` 添加指引与公开资料 → `context` 注入偏好 → `before_provider_request` 落实预算 → 模型写出 `topics` 和 `reply` → `tool_call` 核权 → `execute` 接收正文并终止本轮。只接受工具提交的模型答复，不展示思考过程或工具外文本。对照[第 5 章][pi-ch5]、[第 6 章 §4–5][pi-ch6]。
+2. **比较两条事件路径。** 本地风险通过 `input → handled` 返回简短安全话术。普通咨询由 `before_agent_start` 添加指引与预取资料，`context` 注入偏好，`before_provider_request` 落实预算。每次 `tool_call` 都会核权。补查工具将结果送回 Pi 循环，答复工具以 `terminate: true` 收束。对照[第 5 章][pi-ch5]、[第 6 章 §4–5][pi-ch6]。
 3. **区分修改和观察。** `session.subscribe` 的 `message_end` 对照已发送的预算和上游报告的用量，`tool_execution_end` 记录成功标志。实验分支跨轮保留筛选后的两轮公开问答、归档事项、显示偏好和至多一个未答追问标记。见[离线测试](tests/test_hospital.py)和[第 7 章][pi-ch7]。
 
 **要读追问代码，在 VS Code 搜 `Pi 追问｜`。** 对照[第 6 章 §3.2：事件菜单](https://dg-ai-notes.pages.dev/modules/pr06-events/#32-事件菜单速查)，从 [Pi 事件实现](bridge/pi.mjs) 跟下面这个例子：
@@ -132,26 +134,35 @@ flowchart TD
 | “怎么挂号？” | low，低推理 | 600 |
 | “儿科号源、医保和停车分别怎么安排？” | high，高推理 | 1,200 |
 
-每次模型调用前，服务按已纳入的患者需求选档。普通首问最多调用模型一次；运行中每消费一批补充，最多再调用一次。输出预算包含模型思考和工具参数。`totalTokens` 含最终一次调用的输入和输出，SSE 的 `runUsage` 汇总本次运行。默认模型为 `deepseek-flash`，可通过部署环境的 `DEEPSEEK_MODEL` 指定兼容模型。[DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)
+每次模型调用前，服务按已纳入的患者需求选档。首问和 Pi 每次消费的一批补充各有一次直接答复机会。只有成功单独补查公开目录后才允许再调用一次模型。输出预算包含模型思考和工具参数。`modelCalls` 和 `totalTokens` 统计最终采纳那一遍的所有调用，SSE 的 `runUsage` 汇总整次运行。默认模型为 `deepseek-flash`，可通过部署环境的 `DEEPSEEK_MODEL` 指定兼容模型。[DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)
 
-### 实验分支的两轮问答与压缩
+### 第八章 · 系统提示和工具输出
 
-本地分支 `experiment/two-turn-compaction` 实现第二种方案。每个账户在 30 分钟有效会话中保留最近两次成功的公开目录咨询或办理追问。下一次携带同一 `sessionId` 时，这些问答作为 Pi 的 `custom` 消息恢复。历史片段只帮助理解“那边”“接下来呢”等指代，工具继续按当前请求核权。
+分支 `codex/hospital-context-v2` 从两轮压缩实验 `093c373` 继续开发。实现参考[第八章的输入裁剪、动态提示和分支摘要](https://dg-ai-notes.pages.dev/modules/ch08-context-engineering/)，也借鉴了 [OpenAI 开源客服示例](https://github.com/openai/openai-cs-agents-demo) 先区分诉求、按场景提供下一步选择的做法。项目继续使用一个 Pi 会话和两个医院工具。
 
-例如患者问“轮椅在哪里？我的标记是 PRIVATE”，客服回答“无障碍坡道在东门右侧”。下轮可以看到“问：轮椅在哪里；答：无障碍坡道在东门右侧”。[筛选代码](hospital_agent/history.py) 只复制完全由公开服务词组成的问句分句，以及与所引目录逐句相符的答复片段。自由表述会降为公开主题，客服的办理追问会记为固定事项。个人预约、医疗安全分流、思考、工具参数和失败草稿都不写入问答历史。
+1. [policy.py](hospital_agent/policy.py) 的 `relevant_services` 根据问句和公开主题选出至多三项单语资料。静态人设包含目录索引，`before_agent_start` 加入本轮授权和所选正文。患者文字留在用户消息里。插话被 Pi 消费后重新选择资料和权限。
+2. [pi.mjs](bridge/pi.mjs) 的 `read_services` 只接收公开目录 ID。工具的 `content` 按请求顺序去重，最多返回三条，连同缺项提示最多 512 个 UTF-8 字节。超出预算就停在完整条目的边界。内部 `details.ids` 记录实际返回项。补查后的模型请求只开放答复工具，重复补查、未展示的引用和不完整答复会被拒绝。
+3. `lookup_service` 提交患者正文。在 `agent_settled` 钩子里检查引用是否来自本次预取或补查。Python 另行检查数字、风险与权限。这些检查无法证明每句话都正确。网页用通过检查的来源显示相关追问，点击只填入输入框，患者可以编辑后再发送。
 
-| 时机 | 实验分支的行为 |
-| --- | --- |
-| 第三次公开咨询完成 | 保留最新两次的片段，更早的事项折入归档。摘要最多保留四个公开主题及三种办理追问标记。真正待答的最后一个问题仍由 `pending_clarification` 单独记录。 |
-| 下次普通请求开始 | 构造历史片段，估算它们及请求主要字段的 UTF-8 字节数。历史回放预算为 1,024 字节，整份请求硬上限为 24,000 字节。任一预算预计已使用至少 80% 且有片段时，在首问前执行 `await session.compact()`。这两个数是实验的应用预算，与 DeepSeek 公布的模型 token 窗口单位不同。 |
-| Pi 派发 `session_before_compact` | [注册的处理函数](bridge/history.mjs) 用公开主题和历史追问生成 `{answeredPublicTopics, askedAbout}`，沿用 Pi 算出的切点。SDK 将摘要写入本次内存会话，后续模型请求只携带摘要和当前问题等必要上下文。摘要在本地生成，模型调用数不增加。 |
-| 最终答复通过校验 | Python 核对并保存归档，替换已压缩的片段；HTTP JSON 或 SSE 的 `done.historyCompacted` 为 `true` 表示这次提交了压缩结果。失败重试仍使用上次成功的历史。插话期间继续执行实际出站报文的硬上限。 |
+例如问“门诊几点开门”，系统只预取 `hours`。用当前中文样本按紧凑 JSON 序列化，整份目录正文为 1,252 字节，这次只需 87 字节。这个对比只计公开资料，不含提示词、工具描述和历史，也不能直接换算成 token 节省比例。
 
-运行以下离线用例可分别看到两轮回放和真实 SDK 压缩路径。它们使用本机模拟的 DeepSeek 接口。[集成测试](tests/test_hospital.py)
+如果问“行动不便可以借助什么设备”，模型可以先用 `read_services` 查 `travel`，读到借用位置，再用 `lookup_service` 写出“轮椅可以在一层服务台借用”。这条路径总共请求模型两次，压缩和分支摘要均在本地完成。
+
+### 第九章 · 保留完整问答和回到首问
+
+[第九章的切点算法](https://dg-ai-notes.pages.dev/modules/ch09-compaction/)把切点定义为第一条保留的消息。这里的完整轮次是筛选后的公开问题与核实过的答复片段。每个账户只保留一个 30 分钟有效的会话，服务重启会清空它。
+
+- **普通追问**。同一 `sessionId` 恢复最近两轮可公开回放的问答。[history.py](hospital_agent/history.py) 只复制完全匹配服务词表的问句分句，答复只取目录中可以逐句核对的片段，其余用目录标题代替。患者问“轮椅在哪里？我的标记是 PRIVATE”，只会回放“轮椅在哪里”。预约明细、风险原文、思考、工具参数和失败草稿不进入历史。
+- **回到首问**。首次成功的公开咨询另存主题、至多三个固定意图词和可选的追问码。例如 `travel` 和“轮椅、位置”。明确说“回到最开始的问题”时，[history.mjs](bridge/history.mjs) 用这个摘要作为树的起点，调用 `collectEntriesForBranchSummary` 找到离开的路径，再用 `branchWithSummary` 从起点分叉。模型只看首问摘要、离开路径的公开事项、本轮指引和新问题。成功后新分支继续积累两轮问答。每次 HTTP 请求会重建这棵小树，不保存整棵 Pi 会话树。当前支持回到首个公开主题，其他旧问题可直接点名重查。
+- **预算压缩**。历史按 `appendMessage(user)` 和 `appendCustomMessageEntry` 成对恢复。回放预算为 1,024 字节，整份请求预算为 24,000 字节。任一项预计用到 80% 时，普通路径在 `prompt()` 前执行 `session.compact()`。若有两轮且最近一轮与摘要合计低于回放阈值，就用 `estimateTokens` 设置 `keepRecentTokens`，让 Pi 从最后一个历史 `user` 开始保留。否则整轮归档。应用预算使用 UTF-8 字节，Pi 的 token 估算只用于定位切点。
+- **校验与提交**。`session_before_compact` 检查切点 ID 和轮数，生成 `{answeredPublicTopics, askedAbout}`，最多四个公开主题和三类追问。Python 用相同的历史前缀核验摘要，只在最终公开答复通过校验后提交。失败重试沿用上次成功状态。`historyCompacted` 只表示执行并提交了压缩。切换分支和插话各自独立，历史消息不消耗插话名额，也不能恢复预约授权。
+
+在网页依次问“轮椅在哪里”“怎么挂号”“医保怎么用”“几点开门”“口腔科在哪里”“药房在哪里”，再点“回到最开始的问题”。此时轮椅已退出最近四个主题，首问摘要仍能定位到借用服务。换账户或开启新会话后不会恢复它。
+
+以下[离线集成测试](tests/test_hospital.py)通过本机模拟上游检查 Pi 实际发出的请求。
 
 ```powershell
-.\.venv\Scripts\python -m unittest discover -s tests -k two_filtered -v
-.\.venv\Scripts\python -m unittest discover -s tests -k native_history_compaction -v
+.\.venv\Scripts\python -m unittest discover -s tests -k return_to_first -k compaction -k read_services -v
 ```
 
 ## HTTP 接口与部署
@@ -188,7 +199,7 @@ flowchart TD
 
 例如，直接发送“门诊几点开门？一句话告诉我”即可，无须填 `style`。普通回答成功后，`replyStyle` 表示本轮采用的风格（`brief/detail/steps`），同一 `sessionId` 下一次只问“周六呢？”会沿用 `brief`。再说“只这次分步讲”则本轮为 `steps`，下一轮仍为 `brief`；说“以后详细说”则切换会话偏好。跨会话不继承。受保护的本地回复不做模型偏好识别，`replyStyle` 为 null。此字段不是对实际句数的校验。
 
-成功响应包含 `reply`、`replyMode`（`model` / `local_safety` / `local_policy` / `local_private`）、`sources`（资料 ID）、`reasoning`、`modelCalls`、`totalTokens`、`simulated` 和 `sessionId`。`modelCalls` 统计是否请过模型，即使模型选中了敏感主题，最终正文也可能是本地回复。每个账户每分钟最多 12 个请求，同时只处理一轮；桥接任务默认最多等 45 秒。无有效模型正文不会退回目录拼接，失败返回错误。用新的密钥启动 `serve` 后，执行上面的 `ask visitor` 命令即可验真：普通公开咨询预期 `replyMode=model`、`modelCalls=1`，可结合 `totalTokens` 和服务商用量记录核对；`GET /healthz` 不能证明模型连通。
+成功响应包含 `reply`、`replyMode`（`model` / `local_safety` / `local_policy` / `local_private`）、`sources`（资料 ID）、`reasoning`、`modelCalls`、`totalTokens`、`historyCompacted`、`simulated` 和 `sessionId`。普通公开咨询预期 `replyMode=model`，直接答复时 `modelCalls=1`，补查后答复时为 2。输入命中本地规则时为 0。模型识别出敏感主题时也会改用本地回复。每个账户每分钟最多 12 个请求，同时只处理一轮，桥接任务默认最多等 45 秒。无有效模型正文时返回错误。可用 `ask visitor` 命令和服务商用量记录核对，`GET /healthz` 只验证服务存活。
 
 ```sh
 python -m unittest discover -s tests -v
@@ -197,7 +208,7 @@ docker run -d --name songting-hospital --restart unless-stopped --env-file .env 
 curl -fsS http://127.0.0.1:3100/healthz
 ```
 
-**只验真实模型，不运行模拟测试：** 先用已轮换的 DeepSeek 密钥启动 `serve`，再在另一个 PowerShell 执行以下两行。此检查连续提交四次公开咨询，验证一句话正文、优先级、跨轮沿用及仅本轮覆盖，最多产生四次正常 API 用量；不读取患者预约，也不启用模拟传输。
+**只验真实模型，不运行模拟测试。** 先用已轮换的 DeepSeek 密钥启动 `serve`，再在另一个 PowerShell 执行以下两行。此检查连续提交四次资料已预取的公开咨询，预期各调用一次模型，验证一句话正文、优先级、跨轮沿用及仅本轮覆盖。若模型仍选择补查会产生额外用量并触发该测试的调用次数断言。
 
 ```powershell
 $env:HOSPITAL_LIVE_CHECK = "1"

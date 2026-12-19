@@ -151,6 +151,30 @@ class RunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(third["messages"][-1]["content"][0]["text"], "再说明入口")
         self.assertEqual(self.frames[-1][1]["runUsage"]["reportedCalls"], 3)
 
+    async def test_steer_while_finishing_directory_read(self):
+        def read_then_answer(number):
+            if number == 1:
+                self.upstream.reply = {"topics": ["travel"]}
+                return
+            if number == 2:
+                self.started.set()
+                self.resume.wait(30)
+            self.upstream.reply = [["travel"]]
+            self.upstream.draft = "旧草稿" if number == 2 else self.draft
+
+        self.upstream.before_reply = read_then_answer
+        await self.start()
+        self.assertEqual(await self.offer("我坐轮椅"), 202)
+        self.resume.set()
+        await asyncio.wait_for(self.task, 10)
+        initial, lookup, revised = self.upstream.payloads
+        self.assertEqual(lookup["messages"][-1]["role"], "tool")
+        self.assertEqual(revised["messages"][-1]["content"][0]["text"], "我坐轮椅")
+        self.assertEqual(revised["tools"], initial["tools"])
+        final = self.frames[-1][1]
+        self.assertEqual((final["reply"], final["modelCalls"], final["totalTokens"]), (self.draft, 1, 61))
+        self.assertEqual(final["runUsage"], dict(reportedCalls=3, reportedTokens=183, complete=True))
+
     async def test_model_safety_precedes_queued_steering(self):
         self.first_topics = ["crisis"]
         await self.start()
@@ -176,7 +200,7 @@ class RunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sessions, 1)
         self.assertEqual(await self.offer("过期"), 404)
         self.resume.set()
-        self.assertEqual((await post(self.app, who=1))[0], 200)
+        self.assertEqual((await post(self.app, {"question": "怎么停车"}, who=1))[0], 200)
 
     async def test_unsafe_final_is_not_a_partial(self):
         self.draft = "https://example.invalid"

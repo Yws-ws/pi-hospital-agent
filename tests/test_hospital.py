@@ -46,6 +46,12 @@ class TurnBoundaryTests(unittest.TestCase):
             for secret in [*APPOINTMENTS, *APPOINTMENTS.values(), *ACCOUNTS]:
                 self.assertNotIn(secret, data)
 
+    def test_accessible_directions_after_pediatrics(self):
+        turn = prepare_turn("我坐轮椅从东门怎么进？", False, "steps", ["pediatrics"])
+        self.assertIn(DIRECTORY["accessible_route"]["text"], turn["dynamicPrompt"])
+        self.assertIn(DIRECTORY["travel"]["text"], turn["dynamicPrompt"])
+        self.assertNotIn(DIRECTORY["insurance"]["text"], turn["dynamicPrompt"])
+
     def test_protected_responses_only(self):
         self.assertEqual(local_reply("my_visit", "demo-a", False, "zh"), (MESSAGES["denied"], [], "local_policy"))
         self.assertEqual(local_reply("my_visit", "demo-a", True, "zh")[1:], (["my_visit"], "local_private"))
@@ -71,13 +77,19 @@ class MockDeepSeek(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        tools = isinstance(next_reply, list)
-        delta = {"tool_calls": [
-            {"index": i, "id": f"call_{i}", "type": "function",
-             "function": {"name": "lookup_service", "arguments": json.dumps({"topics": topics, "reply": self.server.draft,
-                                                                            "styleRequest": None})}}
-            for i, topics in enumerate(next_reply)
-        ]} if tools else {"content": next_reply}
+        tools = isinstance(next_reply, (dict, list))
+        if isinstance(next_reply, dict):
+            delta = {"tool_calls": [{"index": 0, "id": "read_0", "type": "function",
+                                     "function": {"name": "read_services", "arguments": json.dumps(next_reply)}}]}
+        elif tools:
+            delta = {"tool_calls": [
+                {"index": i, "id": f"call_{i}", "type": "function",
+                 "function": {"name": "lookup_service", "arguments": json.dumps(
+                     {"topics": topics, "reply": self.server.draft, "styleRequest": None})}}
+                for i, topics in enumerate(next_reply)
+            ]}
+        else:
+            delta = {"content": next_reply}
         for content, finish in [(dict(role="assistant", **delta), None), ({}, "tool_calls" if tools else "stop")]:
             chunk = {"id": "chat-test", "object": "chat.completion.chunk", "model": "deepseek-flash",
                      "choices": [{"index": 0, "delta": content, "finish_reason": finish}]}
@@ -131,7 +143,7 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.upstream.payloads = []
         self.upstream.reply = [["hours"]]
-        self.upstream.draft = "请从松汀路东门进入 A 楼。"  # 仅协议测试使用；不用于服务或真实模型验收。
+        self.upstream.draft = "门诊服务台午间照常受理。"  # 仅协议测试使用；不用于服务或真实模型验收。
 
         async def bridge(turn, key, model, **options):
             endpoint = f"http://127.0.0.1:{self.upstream.server_port}"
@@ -155,21 +167,27 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.ok({"question": "药房在哪"}))["sources"], ["pharmacy"])
 
     async def test_actual_outbound_payload(self):
-        for question, level, tokens in [("几点开门", "off", 240), ("怎么挂号", "low", 600),
-                                        ("分别告诉我儿科号源、医保和停车", "high", 1200)]:
-            self.upstream.reply = [["pediatrics", "travel", "pediatrics"]]
+        for question, level, tokens, sources in [("几点开门", "off", 240, ["hours"]),
+                                                  ("怎么挂号", "low", 600, ["registration"]),
+                                                  ("分别告诉我儿科号源、医保和停车", "high", 1200,
+                                                   ["pediatrics", "travel", "insurance"])]:
+            self.upstream.reply = [[*sources, sources[0]]]
+            self.upstream.draft = DIRECTORY[sources[0]]["text"]
             with self.assertLogs("uvicorn.error", level="INFO") as logs:
                 res = await self.ok({"question": question, "style": "steps"})
             self.assertTrue(any(f"level={level} max_tokens={tokens} total_tokens=61" in row for row in logs.output))
             self.assertNotIn(question, str(logs.output))
             self.assertEqual((res["reasoning"], res["modelCalls"]), (level, 1))
-            self.assertEqual(res["sources"], ["pediatrics", "travel"])
+            self.assertEqual(res["sources"], sources)
             self.assertEqual((res["replyMode"], res["reply"]), ("model", self.upstream.draft))
             # Pi 导读｜第 3、6 章：断言模拟上游实际收到的报文，才能发现 SDK 丢弃推理参数或暴露了多余工具。
             body = self.upstream.payloads[-1]
-            self.assertEqual([t["function"]["name"] for t in body["tools"]], ["lookup_service"])
-            self.assertIn("普通咨询或问路", body["messages"][0]["content"])
-            self.assertIn(DIRECTORY["pediatrics"]["text"], body["messages"][0]["content"])
+            self.assertCountEqual([t["function"]["name"] for t in body["tools"]], ["lookup_service", "read_services"])
+            system = body["messages"][0]["content"]
+            self.assertIn("普通咨询或问路", system)
+            self.assertNotIn("Current working directory", system)
+            for key, entry in DIRECTORY.items():
+                self.assertEqual(entry["text"] in system, key in sources, key)
             self.assertEqual((body["tool_choice"], body["safety_check"]), ("auto", {"level": "high"}))
             self.assertNotIn("显示偏好（不授权）", body["messages"][0]["content"])
             self.assertIn("用中文回答，分步说明", body["messages"][1]["content"])
@@ -180,6 +198,32 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["max_tokens"], tokens)
             self.assertNotIn("max_completion_tokens", body)
         self.assertEqual(len(self.upstream.payloads), 3)
+
+    async def test_read_services_then_answer_with_bounded_tool_output(self):
+        def choose(number):
+            self.upstream.reply = ({"topics": ["travel", "insurance", "registration", "pharmacy"]}
+                                   if number == 1 else [["travel"]])
+        self.upstream.before_reply = choose
+        self.addCleanup(delattr, self.upstream, "before_reply")
+        self.upstream.draft = "可在一层服务台借用轮椅。"
+        result = await self.ok({"question": "行动不便可以借助什么设备？"})
+        first, second = self.upstream.payloads
+        self.assertNotIn(DIRECTORY["travel"]["text"], str(first))
+        tool = second["messages"][-1]
+        self.assertEqual(tool["role"], "tool")
+        self.assertIn(DIRECTORY["travel"]["text"], tool["content"])
+        self.assertNotIn(DIRECTORY["pharmacy"]["text"], tool["content"])
+        self.assertIn("部分条目未返回", tool["content"])
+        self.assertLessEqual(len(tool["content"].encode()), 512)
+        self.assertEqual([t["function"]["name"] for t in second["tools"]], ["lookup_service"])
+        self.assertEqual((result["reply"], result["modelCalls"], result["totalTokens"]), (self.upstream.draft, 2, 122))
+
+    async def test_disallow_unseen_sources_private_reads_and_repeated_lookup(self):
+        for reply, calls in [([["pharmacy"]], 1), ({"topics": ["my_visit"]}, 1), ({"topics": ["travel"]}, 2)]:
+            self.upstream.payloads.clear()
+            self.upstream.reply = reply
+            self.assertEqual((await post(self.app))[0], 502)
+            self.assertEqual(len(self.upstream.payloads), calls)
 
     async def test_real_pi_progress_is_redacted_until_done(self):
         events = []
@@ -216,8 +260,11 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.upstream.payloads)
 
     async def test_summary(self):
-        self.upstream.reply = [["hours", "travel", "registration", "insurance", "pharmacy"]]
-        first = await self.ok({"question": "我的临时标记ABC，只查公开信息"})
+        self.upstream.reply = [["hours", "travel", "registration"]]
+        first = await self.ok({"question": "我的临时标记ABC，几点开门，如何停车和挂号"})
+        self.upstream.reply = [["insurance", "pharmacy"]]
+        await self.ok({"sessionId": first["sessionId"], "question": "医保和药房呢？"})
+        self.upstream.reply = [["hours"]]
         await self.ok({"sessionId": first["sessionId"], "question": "那里几点开门"})
         messages = self.upstream.payloads[-1]["messages"]
         self.assertIn("最近的公开查询主题：travel、registration、insurance、pharmacy。", messages[0]["content"])
@@ -236,7 +283,10 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
         first = await ask("travel", "轮椅在哪里？我的标记是PRIVATE", "无障碍坡道在东门右侧。额外标记SECRET。")
         follow = {"sessionId": first["sessionId"]}
         await ask("hours", "门诊几点开门？", DIRECTORY["hours"]["text"], **follow)
-        self.assertEqual(replay(), ["历史公开问答\n问：轮椅在哪里\n答：无障碍坡道在东门右侧"])
+        self.assertEqual(replay(), ["历史公开问答\n问：轮椅在哪里"])
+        sent = str(self.upstream.payloads[-1]["messages"])
+        self.assertIn("已核实的历史答复：无障碍坡道在东门右侧", sent)
+        self.assertNotRegex(sent, "PRIVATE|SECRET")
         await ask("pharmacy", "药房在哪里？", DIRECTORY["pharmacy"]["text"], **follow)
         self.assertEqual(len(replay()), 2)
         await ask("travel", "入口怎么走？", DIRECTORY["travel"]["text"], **follow)
@@ -244,14 +294,67 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("问：门诊几点开门", replay()[0])
         self.assertIn("问：药房在哪里", replay()[1])
         self.assertEqual((await post(self.app, follow, who=1))[0], 404)
+        self.upstream.reply = [["hours"]]
         await self.ok(who=1)
         self.assertEqual(replay(), [])
 
+    async def test_return_to_first_after_eviction(self):
+        follow = {}
+        for topic, question in [("travel", "轮椅在哪里？我的标记是PRIVATE"), ("registration", "怎么挂号？"),
+                                ("insurance", "医保怎么用？"), ("hours", "几点开门？"), ("dental", "口腔科在哪里？"),
+                                ("pharmacy", "药房在哪里？"), ("travel", "回到最开始那个问题，在哪里借？")]:
+            self.upstream.reply, self.upstream.draft = [[topic]], DIRECTORY[topic]["text"]
+            result = await self.ok(dict(follow, question=question))
+            follow = {"sessionId": result["sessionId"]}
+        messages = self.upstream.payloads[-1]["messages"]
+        self.assertIn("首次公开咨询", str(messages[2]))
+        self.assertIn("轮椅", str(messages[2]))
+        self.assertIn("summary of a branch", str(messages))
+        self.assertIn("pharmacy", str(messages[3]))
+        self.assertNotRegex(str(messages[1:]), "PRIVATE|历史公开问答|药房在哪里")
+        self.assertEqual(len(self.upstream.payloads), 7)
+        await self.ok(dict(follow, question="那边呢？"))
+        self.assertNotIn("药房在哪里", str(self.upstream.payloads[-1]["messages"]))
+        self.upstream.reply = [["clarify"]]
+        await self.ok({"question": "回到第一个问题"})
+        self.assertNotIn("首次公开咨询", str(self.upstream.payloads[-1]["messages"][1:]))
+
+    async def test_return_to_first_with_only_archive_left(self):
+        self.upstream.reply, self.upstream.draft = [["travel"]], DIRECTORY["travel"]["text"]
+        first = await self.ok({"question": "轮椅在哪里？" + "停车" * 145})
+        follow = {"sessionId": first["sessionId"]}
+        self.upstream.reply, self.upstream.draft = [["unknown"]], "目录中没有该信息。"
+        missing = await self.ok(dict(follow, question="有失物招领处吗？"))
+        self.assertTrue(missing["historyCompacted"])
+        self.upstream.reply, self.upstream.draft = [["travel"]], DIRECTORY["travel"]["text"]
+        await self.ok(dict(follow, question="回到第一个问题"))
+        messages = self.upstream.payloads[-1]["messages"][1:]
+        self.assertIn("首次公开咨询", str(messages))
+        self.assertIn("summary of a branch", str(messages))
+        self.assertNotIn("失物招领", str(messages))
+
+    async def test_compaction_keeps_newest_question_and_answer_together(self):
+        turn = prepare_turn("几点开门？", False, "detail", [])
+        turn["testEndpoint"] = f"http://127.0.0.1:{self.upstream.server_port}"
+        turn["exchanges"] = [
+            {"question": "怎么挂号", "answer": DIRECTORY["registration"]["text"] * 6,
+             "topics": ["registration"], "askedAbout": None},
+            {"question": "轮椅在哪里", "answer": "轮椅可在一层服务台借用", "topics": ["travel"], "askedAbout": None}]
+        result = await run_pi(turn, "test-only", "deepseek-flash")
+        self.assertEqual(result["compactedHistory"]["answeredPublicTopics"], ["registration"])
+        self.assertEqual((result["compactedCount"], result["revision"]), (1, 0))
+        messages = self.upstream.payloads[-1]["messages"]
+        self.assertNotIn("怎么挂号", str(messages[2:]))
+        self.assertIn("轮椅在哪里", str(messages[-3]))
+        self.assertIn("轮椅可在一层服务台借用", str(messages[-2]))
+        self.assertIn("几点开门", str(messages[-1]))
+
     async def test_native_history_compaction_and_retry(self):
-        topics = list(DIRECTORY)[:7]
+        topics = ["travel", "insurance", "registration"]
         self.upstream.reply = [[*topics, "department_or_location"]]
         self.upstream.draft = " ".join(DIRECTORY[key]["text_en"] for key in topics)
-        first = await self.ok({"question": "Where is the entrance?", "language": "en"})
+        first = await self.ok({"question": "Where is the entrance? Insurance? Registration? " + "parking " * 65,
+                               "language": "en"})
         follow = {"sessionId": first["sessionId"], "question": "Is the desk open?"}
         self.assertFalse(first["historyCompacted"])
         self.upstream.reply = None
@@ -270,6 +373,7 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Where is the entrance?", str(self.upstream.payloads[-1]["messages"]))
 
     async def test_short_history_under_request_window_pressure(self):
+        self.upstream.reply, self.upstream.draft = [["travel"]], DIRECTORY["travel"]["text"]
         turn = prepare_turn("问路", False, "detail", [])
         turn["testEndpoint"] = f"http://127.0.0.1:{self.upstream.server_port}"
         turn["exchanges"] = [{"question": "轮椅在哪里", "answer": "无障碍坡道在东门右侧",
@@ -293,7 +397,7 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
         self.upstream.reply = None
         self.assertEqual((await post(self.app))[0], 502)
         self.upstream.reply = [["dental"]]
-        self.assertEqual((await self.ok())["reply"], self.upstream.draft)
+        self.assertEqual((await self.ok({"question": "口腔科在哪里"}))["reply"], self.upstream.draft)
         self.assertEqual(len(self.upstream.payloads), 4)
 
     async def test_reject_empty_unsafe_or_ambiguous_model_draft(self):
@@ -365,6 +469,7 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
             await direct("🙂" * (MAX_QUESTION_CHARS + 1))
         self.assertEqual(caught.exception.status, 413)
         self.assertFalse(self.upstream.payloads)
+        self.upstream.reply = [["clarify"]]
         accepted = await direct("🙂" * MAX_QUESTION_CHARS)
         self.assertEqual(accepted["budget"], {"level": "off", "maxTokens": 240})
         self.assertEqual(len(self.upstream.payloads), 1)
@@ -376,7 +481,7 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["reply"], self.upstream.draft)
         self.assertIn(DIRECTORY["travel"]["text_en"], self.upstream.payloads[-1]["messages"][0]["content"])
         self.upstream.draft = "Use the east gate."
-        direct = await self.ok({"sessionId": first["sessionId"], "style": "brief"})
+        direct = await self.ok({"sessionId": first["sessionId"], "question": "Which entrance?", "style": "brief"})
         self.assertEqual(direct["reply"], self.upstream.draft)
         self.assertIn("用英文回答，直接给结论", self.upstream.payloads[-1]["messages"][1]["content"])
         danger = await self.ok({"sessionId": first["sessionId"], "question": "I might hurt myself. Where is parking?", "style": "steps"})
@@ -384,7 +489,7 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("parking", danger["reply"].lower())
         self.assertEqual((danger["modelCalls"], danger["totalTokens"]), (0, 0))
         self.assertEqual(len(self.upstream.payloads), 2)
-        self.assertEqual((await self.ok())["reply"], self.upstream.draft)
+        self.assertEqual((await self.ok({"question": "入口在哪"}))["reply"], self.upstream.draft)
 
     async def test_pending_question_reaches_pi_context_and_is_consumed(self):
         # 离线协议测试显式提供模型参数；真正请求 DeepSeek 时不使用这些文本。
@@ -424,7 +529,7 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
             ([["booked_department", "travel"], ["urgent"]], ["urgent"], None),
         ]:
             self.upstream.reply = mock
-            turn = dict(prepare_turn("在哪里", False, "detail", []), testEndpoint=endpoint)
+            turn = dict(prepare_turn("入口在哪里，几点开门", False, "detail", []), testEndpoint=endpoint)
             result = await run_pi(turn, "test-only", "deepseek-flash")
             self.assertEqual((result["topics"], result["pendingClarification"], result["modelCalls"]),
                              (topics, pending, 1))

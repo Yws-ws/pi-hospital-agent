@@ -39,7 +39,8 @@ class PiInput:
             raise ServiceError(409, "本次答复已封口，请另起一轮。")
         self.proposed = policy
         self.receipt = asyncio.get_running_loop().create_future()
-        frame = {k: policy[k] for k in ("dynamicPrompt", "level", "maxTokens", "deniedTopics")}
+        frame = {k: policy[k] for k in ("dynamicPrompt", "level", "maxTokens", "deniedTopics",
+                                        "pendingClarification", "prefetched")}
         try:
             self.writer.write((json.dumps(dict(text=text, policy=frame), ensure_ascii=False) + "\n").encode())
             await self.writer.drain()
@@ -121,7 +122,7 @@ async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None, steerin
                 or any(t not in TOPICS for t in data["topics"])
                 or "pendingClarification" not in data or (data["pendingClarification"] is not None
                     and data["pendingClarification"] not in data["topics"])
-                or type(data.get("modelCalls")) is not int or data["modelCalls"] not in (0, 1)
+                or type(data.get("modelCalls")) is not int or data["modelCalls"] not in (0, 1, 2)
                 or "budget" not in data or data["budget"] != (
                     dict(level=turn["level"], maxTokens=turn["maxTokens"]) if data["modelCalls"] else None)
                 or type(data.get("totalTokens")) is not int or data["totalTokens"] < 0
@@ -132,7 +133,7 @@ async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None, steerin
                 or (turn["localTopic"] and data["topics"] != [turn["localTopic"]])
                 or (local and (len(data["topics"]) != 1 or data["reply"] is not None
                                or data["pendingClarification"] is not None))
-                or (not local and (data["audit"] != [True] or not isinstance(data["reply"], str)
+                or (not local and (data["audit"] != [True] * data["modelCalls"] or not isinstance(data["reply"], str)
                                    or not 1 <= len(data["reply"].strip()) <= 2000))):
             raise ValueError("Invalid Pi answer")
         return data
