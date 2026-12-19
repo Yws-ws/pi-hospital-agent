@@ -7,6 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
+import { compactPublicHistory, MAX_INPUT_BYTES, restoreHistory } from "./history.mjs";
 
 // Pi 追问｜同一份映射用于本轮选追问和下一轮还原上下文；只允许固定事项，不存患者原话。
 const clarificationPrompts = new Map([
@@ -66,7 +67,11 @@ async function run(turn, commands, input) {
       return { content: [{ type: "text", text: "已接收本轮答复。" }], details: {}, terminate: true };
     },
   });
-  const settingsManager = SettingsManager.inMemory({ steeringMode: "all", retry: { enabled: false }, compaction: { enabled: false } });
+  const sessionManager = SessionManager.inMemory(cwd);
+  const needsCompaction = restoreHistory(sessionManager, turn, parameters);
+  let compactedHistory = null;
+  const settingsManager = SettingsManager.inMemory({ steeringMode: "all", retry: { enabled: false },
+    compaction: { enabled: false, keepRecentTokens: 1 } });
   let inputTooLong = false;
   // Pi 导读｜第 4 章：替换默认编码助手人设，并关闭文件资源发现；开发用的 skill 不进入患者会话。
   const resourceLoader = new DefaultResourceLoader({
@@ -74,6 +79,8 @@ async function run(turn, commands, input) {
     noContextFiles: true, noPromptTemplates: true,
     systemPromptOverride: () => turn.systemPrompt, appendSystemPromptOverride: () => [],
     extensionFactories: [pi => {
+      // G02：session.compact() 派发真实扩展事件；返回 compaction 后 SDK 写入会话树，省去摘要推理。
+      pi.on("session_before_compact", event => compactPublicHistory(event, turn.archive));
       // Pi 导读｜第 6 章：风险分类来自 Python。handled 表示输入已处理，本轮不进入模型循环。
       pi.on("input", ({ text }) => {
         // 与 Python 相同，按 Unicode 码点而非 UTF-16 长度计数。handled 终止本轮，随后由桥接层报告 413。
@@ -93,6 +100,7 @@ async function run(turn, commands, input) {
       pi.on("context", ({ messages }) => {
         // Pi 已将消费的 steer 作为独立 user 消息加入上下文。只在这个边界切换预算、
         // 清除上一遍候选答复；刚到管道但尚未消费的补充不能改变在途请求。
+        // 恢复的问答在 Pi 内是 custom，压缩摘要是 compactionSummary，均不计入本次插话。
         const delivered = messages.filter(m => m.role === "user").length - 1;
         if (delivered > revision) {
           revision = delivered;
@@ -151,13 +159,14 @@ async function run(turn, commands, input) {
   if (resourceLoader.getExtensions().errors.length) throw Error("Pi 扩展加载失败");
   // Pi 导读｜第 2、5、7 章：每轮新建内存会话。customTools 注册工具，tools 只启用它，不开放 shell 或文件工具。
   const { session } = await createAgentSession({ modelRuntime, model, cwd, resourceLoader, settingsManager,
-    sessionManager: SessionManager.inMemory(cwd), thinkingLevel: turn.level, customTools: [tool], tools: [tool.name] });
+    sessionManager, thinkingLevel: turn.level, customTools: [tool], tools: [tool.name] });
   let calledRevision = -1;
   let oversized = false;
   let sentBudget = null, observedBudget = null, totalTokens = 0;
   const audit = [];
   const stream = session.agent.streamFunction;
   session.agent.streamFunction = (model, context, options) => {
+    if (needsCompaction && !compactedHistory) throw Error("历史压缩必须由本地钩子完成。");
     if (calledRevision === revision || turn.localTopic || inputTooLong) throw Error("本轮禁止继续调用模型。");
     calledRevision = revision;
     // before_agent_start 对一次 prompt 只触发一次；steer 后在这次出站快照换上重新核权的提示词。
@@ -166,7 +175,7 @@ async function run(turn, commands, input) {
       async onPayload(payload, info) {
         // Pi 导读｜项目约束：先执行 Pi 的报文钩子，再量最终 JSON 的 UTF-8 字节数；这不是输出 token 上限。
         const body = (await options?.onPayload?.(payload, info)) ?? payload;
-        if (Buffer.byteLength(JSON.stringify(body)) > 24000) {
+        if (Buffer.byteLength(JSON.stringify(body)) > MAX_INPUT_BYTES) {
           oversized = true;
           throw Error("模型输入超限。");
         }
@@ -213,11 +222,16 @@ async function run(turn, commands, input) {
       writeFrame({ accepted: true });
     }
   }
-  const reader = receiveSteering().catch(error => {
-    inputError = error;
-    if (accepting) return session.abort();
-  });
+  let reader;
   try {
+    // compact() 会先 abort 当前运行，所以先恢复和压缩，再开放 steer 并 prompt 首问。
+    if (needsCompaction) {
+      compactedHistory = (await session.compact()).details;
+    }
+    reader = receiveSteering().catch(error => {
+      inputError = error;
+      if (accepting) return session.abort();
+    });
     await session.prompt(turn.question, { expandPromptTemplates: false });
     accepting = false;
     if (inputError) throw inputError;
@@ -227,7 +241,7 @@ async function run(turn, commands, input) {
     if (!replyPlan || (replyPlan.reply !== null && (audit.length !== 1 || !audit[0] ||
         session.state.messages.findLast(m => m.role === "assistant")?.stopReason !== "toolUse")))
       throw Error("未收到完整且有效的模型工具答复。");
-    return { ...replyPlan, revision, modelCalls: Number(calledRevision >= 0), totalTokens, budget: observedBudget, audit };
+    return { ...replyPlan, compactedHistory, revision, modelCalls: Number(calledRevision >= 0), totalTokens, budget: observedBudget, audit };
   } finally {
     accepting = false;
     input.close();

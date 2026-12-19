@@ -51,14 +51,17 @@ class RunTests(unittest.IsolatedAsyncioTestCase):
 
         self.app = create_app(ACCOUNTS, "test-only", bridge=bridge)
 
-    async def start(self):
+    async def start(self, session_id=None):
         self.disconnect = asyncio.Event()
 
         def capture(raw):
             typ, data = raw.decode().strip().split("\n")
             self.frames.append((typ[7:], json.loads(data[6:])))
 
-        self.task = asyncio.create_task(post(self.app, {"question": "门诊几点开门", "includeMyVisit": True}, who=1,
+        body = {"question": "门诊几点开门", "includeMyVisit": True}
+        if session_id:
+            body["sessionId"] = session_id
+        self.task = asyncio.create_task(post(self.app, body, who=1,
                                             path="/v1/chat/stream", on_body=capture, disconnect=self.disconnect))
         self.addAsyncCleanup(self.close)
         self.assertTrue(await asyncio.to_thread(self.started.wait, 25))
@@ -106,6 +109,22 @@ class RunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.frames[-1][1]["reply"], MESSAGES["urgent"])
         self.assertEqual(self.frames[-1][1]["modelCalls"], 0)
         self.assertFalse(self.frames[-1][1]["runUsage"]["complete"])
+
+    async def test_restored_exchange_is_not_a_steering_message(self):
+        self.resume.set()
+        code, first = await post(self.app, {"question": "周六开放吗？"}, who=1)
+        self.assertEqual(code, 200)
+        self.upstream.payloads.clear()
+        self.started.clear()
+        self.resume.clear()
+        await self.start(first["sessionId"])
+        self.assertEqual(await self.offer("我坐轮椅"), 202)
+        self.resume.set()
+        await asyncio.wait_for(self.task, 10)
+        initial, revised = self.upstream.payloads
+        self.assertIn("历史公开问答", str(initial["messages"]))
+        self.assertEqual(revised["messages"][-1]["content"][0]["text"], "我坐轮椅")
+        self.assertEqual(self.frames[-1][1]["runUsage"]["reportedCalls"], 2)
 
     async def test_another_supplement_during_second_model_call(self):
         second_started, finish_second = threading.Event(), threading.Event()

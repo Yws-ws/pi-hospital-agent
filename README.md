@@ -74,6 +74,7 @@ flowchart TD
 | [hospital_agent/server.py](hospital_agent/server.py) | FastAPI 鉴权，流式读取并限制请求体，检查字段、并发与频率，管理会话摘要和断连取消 | 第 7 章，Web 与 Agent 生命周期 |
 | [hospital_agent/live.py](hospital_agent/live.py) · [chat.html](hospital_agent/chat.html) | 接收同一账户的插话，检查风险和权限，发送给当前 Pi 会话；用 SSE 更新同一条助手消息 | 第 3 章 §4.3/4.4，网页投递与进度展示 |
 | [hospital_agent/policy.py](hospital_agent/policy.py) | 风险识别、推理分档、静态和动态权限、偏好、近期主题、查权取数及排版 | 第 4–6 章，为 `systemPromptOverride`、`input`、`tool_call` 提供策略 |
+| [hospital_agent/history.py](hospital_agent/history.py) · [bridge/history.mjs](bridge/history.mjs) | 筛选最近两轮的公开问答片段，恢复至当前 Pi 会话，在预算紧张时生成结构化摘要 | `appendCustomMessageEntry`、`session.compact()`、`pi.on("session_before_compact")`，见 skill G02 |
 | [hospital_agent/persona.md](hospital_agent/persona.md) | 固定的人设、工具边界、危机优先级，服务启动时读取 | 第 4 章 §4.3，`systemPromptOverride` 的静态底稿 |
 | [hospital_agent/catalog.json](hospital_agent/catalog.json) | 公开目录供模型写答复；预约记录和安全话术只由 Python 读取 | 第 5 章，医院工具使用的本地资料 |
 | [hospital_agent/bridge.py](hospital_agent/bridge.py) | 每次运行创建一个 Node 子进程，流式接口保持 stdin 开放以传送补充，逐行读取回执和结果，最终回收进程 | 第 2、7 章，Python 和 Pi 的调用边界 |
@@ -88,7 +89,7 @@ flowchart TD
 
 1. **从一个普通问题开始。** 以“怎么挂号”为例，从 [服务入口](hospital_agent/server.py) 的 `chat` 跟进 [策略](hospital_agent/policy.py) 的 `prepare_turn`：Python 选择 `low / 600`，写入静态禁区和本轮授权。[桥接层](hospital_agent/bridge.py) 的 `run_pi` 传出这轮 JSON；直到 [适配器](bridge/pi.mjs) 的 `createAgentSession` 才真正进入 Pi。对照[第 2 章：会话与运行时][pi-ch2]、[第 3 章：模型接入][pi-ch3]、[第 4 章：系统提示词][pi-ch4]。
 2. **比较两条事件路径。** 本地风险：`input → handled`，直接返回简短安全话术。普通咨询：`before_agent_start` 添加指引与公开资料 → `context` 注入偏好 → `before_provider_request` 落实预算 → 模型写出 `topics` 和 `reply` → `tool_call` 核权 → `execute` 接收正文并终止本轮。只接受工具提交的模型答复，不展示思考过程或工具外文本。对照[第 5 章][pi-ch5]、[第 6 章 §4–5][pi-ch6]。
-3. **区分修改和观察。** `session.subscribe` 的 `message_end` 对照已发送的预算和上游报告的用量，`tool_execution_end` 记录成功标志；它不改请求。跨轮保留近期公开主题、显示偏好和至多一个未答追问标记，不留风险标签或本轮授权。见[离线测试](tests/test_hospital.py)和[第 7 章][pi-ch7]。
+3. **区分修改和观察。** `session.subscribe` 的 `message_end` 对照已发送的预算和上游报告的用量，`tool_execution_end` 记录成功标志。实验分支跨轮保留筛选后的两轮公开问答、归档事项、显示偏好和至多一个未答追问标记。见[离线测试](tests/test_hospital.py)和[第 7 章][pi-ch7]。
 
 **要读追问代码，在 VS Code 搜 `Pi 追问｜`。** 对照[第 6 章 §3.2：事件菜单](https://dg-ai-notes.pages.dev/modules/pr06-events/#32-事件菜单速查)，从 [Pi 事件实现](bridge/pi.mjs) 跟下面这个例子：
 
@@ -133,9 +134,25 @@ flowchart TD
 
 每次模型调用前，服务按已纳入的患者需求选档。普通首问最多调用模型一次；运行中每消费一批补充，最多再调用一次。输出预算包含模型思考和工具参数。`totalTokens` 含最终一次调用的输入和输出，SSE 的 `runUsage` 汇总本次运行。默认模型为 `deepseek-flash`，可通过部署环境的 `DEEPSEEK_MODEL` 指定兼容模型。[DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)
 
-当前采用**结构化主题摘要**。每个账户保留一个 30 分钟有效的会话：最近四个公开主题、显示偏好，另加一个可空的 `pending_clarification`。例如客服问“想挂号还是找报到位置？”，Python 只记 `department_or_location`；同会话再说“已经挂好了”时，Pi 的 `context` 把上轮问的事项放在这句之前。没有科室名就追问科室，不能从“孩子”猜测儿科。成功回复不是追问时标记清空；新会话或过期不会继承。每轮重建 Pi 内存会话，关闭自动摘要；不重放患者原话、预约结果或授权，不增加模型调用。
+### 实验分支的两轮问答与压缩
 
-如果日后需要保留较长的办理过程，另一种方案是保存经过筛选的最近两轮问答，再在会话接近窗口上限时通过 `session_before_compact` 生成结构化摘要。这会增加上下文和信息保留成本，当前版本采用前一种方式。
+本地分支 `experiment/two-turn-compaction` 实现第二种方案。每个账户在 30 分钟有效会话中保留最近两次成功的公开目录咨询或办理追问。下一次携带同一 `sessionId` 时，这些问答作为 Pi 的 `custom` 消息恢复。历史片段只帮助理解“那边”“接下来呢”等指代，工具继续按当前请求核权。
+
+例如患者问“轮椅在哪里？我的标记是 PRIVATE”，客服回答“无障碍坡道在东门右侧”。下轮可以看到“问：轮椅在哪里；答：无障碍坡道在东门右侧”。[筛选代码](hospital_agent/history.py) 只复制完全由公开服务词组成的问句分句，以及与所引目录逐句相符的答复片段。自由表述会降为公开主题，客服的办理追问会记为固定事项。个人预约、医疗安全分流、思考、工具参数和失败草稿都不写入问答历史。
+
+| 时机 | 实验分支的行为 |
+| --- | --- |
+| 第三次公开咨询完成 | 保留最新两次的片段，更早的事项折入归档。摘要最多保留四个公开主题及三种办理追问标记。真正待答的最后一个问题仍由 `pending_clarification` 单独记录。 |
+| 下次普通请求开始 | 构造历史片段，估算它们及请求主要字段的 UTF-8 字节数。历史回放预算为 1,024 字节，整份请求硬上限为 24,000 字节。任一预算预计已使用至少 80% 且有片段时，在首问前执行 `await session.compact()`。这两个数是实验的应用预算，与 DeepSeek 公布的模型 token 窗口单位不同。 |
+| Pi 派发 `session_before_compact` | [注册的处理函数](bridge/history.mjs) 用公开主题和历史追问生成 `{answeredPublicTopics, askedAbout}`，沿用 Pi 算出的切点。SDK 将摘要写入本次内存会话，后续模型请求只携带摘要和当前问题等必要上下文。摘要在本地生成，模型调用数不增加。 |
+| 最终答复通过校验 | Python 核对并保存归档，替换已压缩的片段；HTTP JSON 或 SSE 的 `done.historyCompacted` 为 `true` 表示这次提交了压缩结果。失败重试仍使用上次成功的历史。插话期间继续执行实际出站报文的硬上限。 |
+
+运行以下离线用例可分别看到两轮回放和真实 SDK 压缩路径。它们使用本机模拟的 DeepSeek 接口。[集成测试](tests/test_hospital.py)
+
+```powershell
+.\.venv\Scripts\python -m unittest discover -s tests -k two_filtered -v
+.\.venv\Scripts\python -m unittest discover -s tests -k native_history_compaction -v
+```
 
 ## HTTP 接口与部署
 
@@ -154,6 +171,8 @@ flowchart TD
 | 更新页面 | [Pi 适配器](bridge/pi.mjs) 从 `session.subscribe` 观察助手的 `message_start`、首次文本/工具参数增量和工具开始事件；仅发送固定阶段码。[Python 桥接](hospital_agent/bridge.py) 逐行转交；[页面](hospital_agent/chat.html) 用 `textContent` 原地更新同一个气泡。只有 `done` 带最终正文，`error` 不带草稿。 |
 
 **对照教材读代码。** [源码学习第 3 章 §4.3–4.4](https://dg-ai-notes.pages.dev/modules/ch03-agent-loop/) 与 [skill 场景 F05](.agents/skills/dg-piagent/references/scenarios/F05-steer-session.md) 对应同一个时机：已发出的模型请求继续完成，Pi 在调用之间消费 steering 队列。查询工具的 `terminate: true` 结束该次工具处理；队列里有补充时，Pi 仍会开始下一遍。整个运行只创建一个 Pi 会话。`pendingClarification` 另用于跨 HTTP 轮次记住客服上次问的是哪件事。
+
+**为什么插话也要检查？** Pi 0.83.0 的 `session.prompt(text)` 会派发扩展的 `input` 事件。在会话流式运行时调用 `session.prompt(text, { streamingBehavior: "steer" })` 同样先走这个钩子，通过后才入队；返回 `handled` 会结束这次投递。直接调用 `session.steer(text)` 则进入 `_queueSteer`，其职责是安排下一次模型调用读取这条消息。在医院网页里，[LiveRun.offer](hospital_agent/live.py) 在投递前检查新增原话和合并文本，风险分支也负责取消原来正在生成的答复。`handled` 本身只处理本次输入。在[离线示例](examples/native-steering.mjs)中可以看到两个入口实际产生的事件。
 
 截图中的“先放空壳、再原地替换”在页面上对应 **一条助手气泡**，而不是每个 token 新增一条消息。本项目的患者正文是工具参数里的 `reply`，不是可直接展示的自由文本。因此流式展示的是**真实进度，不是未经核验的逐字医疗正文**。工具参数、思考、模型草稿都不进入进度帧；公开正文通过服务端检查或受保护分支本地核权后才整体替换。这些检查不是临床或事实准确性的保证。
 

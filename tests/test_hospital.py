@@ -223,6 +223,68 @@ class HospitalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("最近的公开查询主题：travel、registration、insurance、pharmacy。", messages[0]["content"])
         self.assertNotIn("临时标记ABC", str(messages))
 
+    async def test_two_filtered_exchanges_and_eviction(self):
+        async def ask(topic, question, answer, **fields):
+            self.upstream.reply, self.upstream.draft = [[topic]], answer
+            return await self.ok(dict(fields, question=question))
+
+        def replay():
+            return [block["text"] for msg in self.upstream.payloads[-1]["messages"]
+                    if msg["role"] == "user" and isinstance(msg["content"], list)
+                    for block in msg["content"] if block["text"].startswith("历史公开问答")]
+
+        first = await ask("travel", "轮椅在哪里？我的标记是PRIVATE", "无障碍坡道在东门右侧。额外标记SECRET。")
+        follow = {"sessionId": first["sessionId"]}
+        await ask("hours", "门诊几点开门？", DIRECTORY["hours"]["text"], **follow)
+        self.assertEqual(replay(), ["历史公开问答\n问：轮椅在哪里\n答：无障碍坡道在东门右侧"])
+        await ask("pharmacy", "药房在哪里？", DIRECTORY["pharmacy"]["text"], **follow)
+        self.assertEqual(len(replay()), 2)
+        await ask("travel", "入口怎么走？", DIRECTORY["travel"]["text"], **follow)
+        self.assertEqual(len(replay()), 2)
+        self.assertIn("问：门诊几点开门", replay()[0])
+        self.assertIn("问：药房在哪里", replay()[1])
+        self.assertEqual((await post(self.app, follow, who=1))[0], 404)
+        await self.ok(who=1)
+        self.assertEqual(replay(), [])
+
+    async def test_native_history_compaction_and_retry(self):
+        topics = list(DIRECTORY)[:7]
+        self.upstream.reply = [[*topics, "department_or_location"]]
+        self.upstream.draft = " ".join(DIRECTORY[key]["text_en"] for key in topics)
+        first = await self.ok({"question": "Where is the entrance?", "language": "en"})
+        follow = {"sessionId": first["sessionId"], "question": "Is the desk open?"}
+        self.assertFalse(first["historyCompacted"])
+        self.upstream.reply = None
+        self.assertEqual((await post(self.app, follow))[0], 502)
+        self.upstream.reply, self.upstream.draft = [["hours"]], DIRECTORY["hours"]["text_en"]
+        second = await self.ok(follow)
+        self.assertTrue(second["historyCompacted"])
+        texts = [b["text"] for m in self.upstream.payloads[-1]["messages"] if isinstance(m["content"], list)
+                 for b in m["content"] if b.get("type") == "text"]
+        self.assertTrue(any('"answeredPublicTopics"' in t and topics[-1] in t
+                            and '"askedAbout":["department_or_location"]' in t for t in texts))
+        self.assertFalse(any("历史公开问答" in t or "Where is the entrance?" in t for t in texts))
+        self.assertEqual(len(self.upstream.payloads), 3)  # 首问、失败、重试各一次；钩子没有调用摘要模型。
+        self.assertFalse((await self.ok(follow))["historyCompacted"])
+        self.assertIn("已归档的历史追问事项", self.upstream.payloads[-1]["messages"][0]["content"])
+        self.assertNotIn("Where is the entrance?", str(self.upstream.payloads[-1]["messages"]))
+
+    async def test_short_history_under_request_window_pressure(self):
+        turn = prepare_turn("问路", False, "detail", [])
+        turn["testEndpoint"] = f"http://127.0.0.1:{self.upstream.server_port}"
+        turn["exchanges"] = [{"question": "轮椅在哪里", "answer": "无障碍坡道在东门右侧",
+                              "topics": ["travel"], "askedAbout": None}]
+        prefix_bytes = len((turn["systemPrompt"] + turn["dynamicPrompt"]).encode())
+        turn["dynamicPrompt"] += "x" * (19_200 - prefix_bytes)
+        result = await run_pi(turn, "test-only", "deepseek-flash")
+        self.assertEqual(result["compactedHistory"], {"answeredPublicTopics": ["travel"], "askedAbout": []})
+        self.assertEqual(len(self.upstream.payloads), 1)
+        turn["dynamicPrompt"] += "x" * 6000
+        with self.assertRaises(ServiceError) as rejected:
+            await run_pi(turn, "test-only", "deepseek-flash")
+        self.assertEqual(rejected.exception.status, 413)
+        self.assertEqual(len(self.upstream.payloads), 1)
+
     async def test_semantic_risk_and_provider_errors(self):
         self.upstream.reply = [["crisis"], ["hours"]]
         self.assertEqual((await self.ok())["reply"], MESSAGES["crisis"])

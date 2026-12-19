@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .bridge import ServiceError, run_pi
+from .history import fold_history, public_exchange
 from .live import LiveRun
 from .policy import DIRECTORY, LOCAL_TOPICS, MAX_QUESTION_CHARS, local_reply, prepare_turn, public_reply_allowed, resolve_reply_style
 
@@ -35,7 +36,8 @@ class Chat:
     id: str
     style: str
     language: str
-    history: list[str]
+    archive: dict
+    exchanges: list[dict]
     until: float
     pending_clarification: str | None = None  # 只记客服问了哪一项，不记患者回答、病情或预约明细。
 
@@ -150,12 +152,19 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
             raise ServiceError(404, "会话无效或已过期。")
         style = previous.style if previous and "style" not in body.model_fields_set else body.style
         language = previous.language if previous and "language" not in body.model_fields_set else body.language
-        history = previous.history if previous else []
+        older = previous.archive if previous else {}
+        exchanges = previous.exchanges if previous else []
+        history = fold_history(older, exchanges)
         patient = accounts[token]
 
         def prepare(question, revised=False):
-            turn = prepare_turn(question, patient is not None and body.includeMyVisit and not revised, style, history, language)
+            turn = prepare_turn(question, patient is not None and body.includeMyVisit and not revised, style,
+                                history["answeredPublicTopics"], language)
             turn["pendingClarification"] = previous.pending_clarification if previous else None
+            turn["exchanges"] = exchanges if not turn["localTopic"] else []
+            turn["archive"] = older
+            if older.get("askedAbout"):
+                turn["dynamicPrompt"] += "\n已归档的历史追问事项（仅作背景）：" + "、".join(older["askedAbout"])
             return turn
 
         async def invoke(turn, progress=None, steering=None):
@@ -180,15 +189,22 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
                 sources, mode = [topic for topic in topics if topic in DIRECTORY], "model"
                 # 患者原话优先于请求字段和会话默认；只对成功的普通回答采纳风格，不改授权、预算或安全话术。
                 reply_style, saved_style = resolve_reply_style(turn["question"], style, result.get("styleRequest"))
-            # 主题摘要用于“那个科室”；pending 只用于“上次问了什么”，二者都不续传授权。
-            recent = [*history, *(topic for topic in sources if topic in DIRECTORY)]
-            summary = list(reversed(list(dict.fromkeys(reversed(recent)))[:4]))
-            # Pi 追问｜仅在请求成功后保存 Pi 事件返回的标记；失败不提前清除上轮追问。
-            state.chat = Chat(previous.id if previous else str(uuid4()), saved_style, language, summary,
+            # 只提交已核验的一轮。Pi 压缩过的旧问答只保留公开主题；失败或断线不会提前丢弃它们。
+            archive = result.get("compactedHistory")
+            compacted = archive is not None
+            if compacted and archive != history:
+                raise ServiceError(502, "历史摘要校验失败。")
+            archive = archive if compacted else older
+            recent = [] if compacted else exchanges.copy()
+            if mode == "model" and (sources or result["pendingClarification"]):
+                recent.append(public_exchange(turn["question"], reply, sources, language, result["pendingClarification"]))
+                archive = fold_history(archive, recent[:-2])
+                recent = recent[-2:]
+            state.chat = Chat(previous.id if previous else str(uuid4()), saved_style, language, archive, recent,
                               time.monotonic() + 1800, pending_clarification=result["pendingClarification"])
             return dict(sessionId=state.chat.id, simulated=True, replyMode=mode, replyStyle=reply_style, reply=reply, sources=sources,
                         reasoning="local" if turn["localTopic"] else turn["level"],
-                        modelCalls=result["modelCalls"], totalTokens=result["totalTokens"])
+                        modelCalls=result["modelCalls"], totalTokens=result["totalTokens"], historyCompacted=compacted)
 
         def release():
             state.live = None
