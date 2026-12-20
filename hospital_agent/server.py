@@ -172,7 +172,8 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
             revisit = returns_to_first(question)
             target = first if revisit else None
             turn = prepare_turn(question, patient is not None and body.includeMyVisit and not revised, style,
-                                target["topics"] if target else history["answeredPublicTopics"], language, returning=bool(target))
+                                target["topics"] if target else history["answeredPublicTopics"], language,
+                                returning=bool(target), supplement=revised)
             if target and not turn["localTopic"]:
                 turn["returnTo"] = target
                 focus = target["focus"] or target["topics"] or [target["askedAbout"]]

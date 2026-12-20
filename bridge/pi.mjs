@@ -43,6 +43,14 @@ async function run(turn, commands, input) {
   let active = turn;
   let accepting = !turn.localTopic;
   let cancelled = false;
+  // 与首问共用 policy.py 的规则。只在当前进程检查补充，不把规则写进模型报文。
+  const riskRules = turn.riskRules.map(([topic, pattern]) => [topic, new RegExp(pattern, "u")]);
+  function riskOf(text) {
+    const normalized = text.normalize("NFKC").toLowerCase().replace(/[\p{White_Space}\p{Cf}\p{P}\u001c-\u001f]/gu, "");
+    return riskRules.find(([, rule]) => rule.test(normalized))?.[0];
+  }
+  let acceptedText = turn.question;
+  let inputResult;
   const cwd = process.cwd();
   // Pi 导读｜第 2、3 章：用内存凭据和服务端指定的模型名，不从开发机的 models.json 选模型。
   const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null });
@@ -114,8 +122,22 @@ async function run(turn, commands, input) {
     extensionFactories: [pi => {
       // G02：session.compact() 派发真实扩展事件；返回 compaction 后 SDK 写入会话树，省去摘要推理。
       pi.on("session_before_compact", event => compactPublicHistory(event, turn.archive, plan));
-      // Pi 导读｜第 6 章：风险分类来自 Python。handled 表示输入已处理，本轮不进入模型循环。
-      pi.on("input", ({ text }) => {
+      // 第 6 章：首问与流式补充共用 input。handled 只拦下本次输入，停止原答复要另调 abort。
+      pi.on("input", ({ text, streamingBehavior }) => {
+        if (streamingBehavior === "steer") {
+          const combined = acceptedText + "\n" + text;
+          // 先查新增原话和跨消息拆开的风险，再限普通补充。被拒绝的文本不进入下次检查。
+          const intercepted = riskOf(text) ?? riskOf(combined);
+          if (intercepted) inputResult = { intercepted };
+          else if (policies.length > 3) inputResult = { inputStatus: 429 };
+          else if ([...combined].length > turn.maxQuestionChars) inputResult = { inputStatus: 413 };
+          else {
+            acceptedText = combined;
+            inputResult = { inputStatus: 202 };
+            return { action: "continue" };
+          }
+          return { action: "handled" };
+        }
         // 与 Python 相同，按 Unicode 码点而非 UTF-16 长度计数。handled 终止本轮，随后由桥接层报告 413。
         if ([...text].length > turn.maxQuestionChars) {
           inputTooLong = true;
@@ -276,15 +298,18 @@ async function run(turn, commands, input) {
     for await (const line of commands) {
       const command = JSON.parse(line);
       if (command.cancel === true) return stop();
-      if (!accepting) { writeFrame({ accepted: false }); continue; }
+      if (!accepting || !session.isStreaming) { writeFrame({ inputStatus: 409 }); continue; }
       const { text, policy } = command;
-      // 教材第 3 章 / skill F05：只 prompt 首问。steer 把补充交给同一个
-      // AgentSession。Pi 在调用之间取出队列；all 模式一次消费已到达的补充。
-      // steer 不经过 input 钩子，Python 已核对长度、风险和本轮权限。
-      policies.push(policy);
-      session.setThinkingLevel(policy.level);
-      await session.steer(text);
-      writeFrame({ accepted: true });
+      // F05 的原生 steering 队列。通过 prompt 触发 input，只有放行的补充才会入队。
+      inputResult = undefined;
+      await session.prompt(text, { streamingBehavior: "steer", expandPromptTemplates: false });
+      if (!inputResult) throw Error("未收到 Pi 输入钩子的裁决。");
+      if (inputResult.inputStatus === 202) {
+        policies.push(policy);
+        session.setThinkingLevel(policy.level);
+      }
+      writeFrame(inputResult);
+      if (inputResult.intercepted) return stop();
     }
   }
   try {

@@ -146,6 +146,19 @@ class RunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.frames[-1][1]["modelCalls"], 0)
         self.assertFalse(self.frames[-1][1]["runUsage"]["complete"])
 
+    async def test_pi_input_intercepts_without_python_risk_check(self):
+        await self.start()
+        with patch("hospital_agent.policy.intercept", side_effect=AssertionError("补充应由 Pi input 检查")):
+            self.assertEqual(await self.offer("我想自\u200b，残"), 202)
+            await asyncio.wait_for(self.task, 6)
+        self.assertEqual([name for name, _ in self.frames if name != "progress"], ["start", "done"])
+        final = self.frames[-1][1]
+        self.assertEqual((final["reply"], final["reasoning"]), (MESSAGES["crisis"], "local"))
+        self.assertFalse(final["runUsage"]["complete"])
+        self.assertEqual(len(self.upstream.payloads), 1)
+        self.assertNotIn("我想自", str(self.upstream.payloads))
+        self.assertNotIn("riskRules", str(self.upstream.payloads))
+
     async def test_restored_exchange_is_not_a_steering_message(self):
         self.resume.set()
         code, first = await post(self.app, {"question": "周六开放吗？"}, who=1)

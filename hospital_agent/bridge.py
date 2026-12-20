@@ -5,7 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from .policy import LOCAL_TOPICS, TOPICS
+from .policy import LOCAL_TOPICS, RISK_RULES, TOPICS
 
 ADAPTER = Path(__file__).resolve().parents[1] / "bridge" / "pi.mjs"
 
@@ -31,12 +31,14 @@ class PiInput:
         self.writer = None
         self.ready.set()
         if self.receipt and not self.receipt.done():
-            self.receipt.set_result(False)
+            self.receipt.set_result(409)
 
-    async def steer(self, text, policy):
+    async def offer(self, text, prepare):
         await self.ready.wait()
         if self.writer is None:
             raise ServiceError(409, "本次答复已封口，请另起一轮。")
+        # 合并文本仅供重算预算、权限及核对风格。只把新增原话作为本次 Pi 输入。
+        policy = prepare(self.turns[-1]["question"] + "\n" + text, True)
         self.proposed = policy
         self.receipt = asyncio.get_running_loop().create_future()
         frame = {k: policy[k] for k in ("dynamicPrompt", "level", "maxTokens", "deniedTopics",
@@ -44,8 +46,13 @@ class PiInput:
         try:
             self.writer.write((json.dumps(dict(text=text, policy=frame), ensure_ascii=False) + "\n").encode())
             await self.writer.drain()
-            if await asyncio.shield(self.receipt):
+            status = await asyncio.shield(self.receipt)
+            if status == 202:
                 return
+            if status == 413:
+                raise ServiceError(413, "原问题和补充合计超过字符上限。")
+            if status == 429:
+                raise ServiceError(429, "每次运行最多接收三条普通补充。")
         except asyncio.CancelledError:
             # 命令已写入；持有发送锁直到收到回执或会话结束，避免下一次 POST 取错回执。
             await asyncio.shield(self.receipt)
@@ -54,12 +61,13 @@ class PiInput:
             self.close()
         raise ServiceError(409, "本次答复已封口，请另起一轮。")
 
-    def acknowledge(self, accepted):
-        if self.receipt is None or self.receipt.done() or type(accepted) is not bool:
+    def acknowledge(self, status):
+        if (self.receipt is None or self.receipt.done() or type(status) is not int
+                or status not in (202, 409, 413, 429)):
             raise ValueError("Unexpected steering acknowledgement")
-        if accepted:
+        if status == 202:
             self.turns.append(self.proposed)
-        self.receipt.set_result(accepted)
+        self.receipt.set_result(status)
 
 
 async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None, steering=None):
@@ -75,7 +83,7 @@ async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None, steerin
     proc = None
     try:
         proc = await asyncio.shield(spawn)
-        first = dict(turn, progress=on_progress is not None, steering=steering is not None)
+        first = dict(turn, progress=on_progress is not None, steering=steering is not None, riskRules=RISK_RULES)
         encoded = (json.dumps(first, ensure_ascii=False) + "\n").encode("utf-8")
         proc.stdin.write(encoded)
         await proc.stdin.drain()
@@ -88,8 +96,18 @@ async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None, steerin
             if (on_progress is not None and isinstance(frame, dict) and set(frame) == {"stage"}
                     and frame["stage"] in ("model", "draft", "check", "revised") and data is None):
                 on_progress(frame["stage"])
-            elif steering and isinstance(frame, dict) and set(frame) == {"accepted"} and data is None:
-                steering.acknowledge(frame["accepted"])
+            elif steering and isinstance(frame, dict) and set(frame) == {"inputStatus"} and data is None:
+                steering.acknowledge(frame["inputStatus"])
+            elif steering and isinstance(frame, dict) and set(frame) == {"intercepted"} and data is None:
+                topic = frame["intercepted"]
+                if topic not in {key for key, _ in RISK_RULES}:
+                    raise ValueError("Invalid Pi input topic")
+                # Pi 已拦截并开始 abort。只接收本地类别，不再读取原答复或草稿。
+                steering.acknowledge(202)
+                steering.turns[-1]["localTopic"] = topic
+                proc.stdin.close()
+                return dict(interrupted=True, revision=len(steering.turns) - 1, topics=[topic],
+                            modelCalls=0, totalTokens=0, pendingClarification=None, audit=[], budget=None, reply=None)
             elif steering and isinstance(frame, dict) and set(frame) == {"used"} and data is None:
                 if type(frame["used"]) is not int or frame["used"] < 0:
                     raise ValueError("Invalid Pi usage")

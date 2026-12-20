@@ -6,7 +6,6 @@ from uuid import uuid4
 from fastapi.responses import Response
 
 from .bridge import PiInput, ServiceError
-from .policy import MAX_QUESTION_CHARS, intercept
 
 
 class LiveRun(Response):
@@ -37,33 +36,11 @@ class LiveRun(Response):
         self.events.put_nowait(("cancelled", {}))
 
     async def offer(self, text):
-        if not self.accepting or self.input.closed:
-            raise ServiceError(409, "本次答复已封口，请另起一轮。")
-        # 单独命中的风险不用等待管道回执，也不把风险原话交给模型。
-        if intercept(text):
-            self.stop_for_risk(self.prepare(text, True))
-            return
         async with self.lock:
             if not self.accepting or self.input.closed:
                 raise ServiceError(409, "本次答复已封口，请另起一轮。")
-            question = self.input.turns[-1]["question"] + "\n" + text
-            if intercept(question):
-                self.stop_for_risk(self.prepare(question, True))
-                return
-            if len(self.input.turns) > 3:
-                raise ServiceError(429, "每次运行最多接收三条普通补充。")
-            if len(question) > MAX_QUESTION_CHARS:
-                raise ServiceError(413, "原问题和补充合计超过字符上限。")
-            # 合并文本仅供 Python 重算预算、核权、校验风格；只把新增原话作为 steer 发给 Pi。
-            await self.input.steer(text, self.prepare(question, True))
-
-    def stop_for_risk(self, turn):
-        self.accepting = False
-        self.input.close()
-        if self.worker:
-            self.worker.cancel()
-        result = dict(topics=[turn["localTopic"]], modelCalls=0, totalTokens=0, pendingClarification=None)
-        self.done(self.finish(turn, result, True), complete=False)
+            # 锁只保证管道请求和回执一一对应，插话由 Pi input 钩子裁决。
+            await self.input.offer(text, self.prepare)
 
     def done(self, final, complete):
         final["runUsage"] = dict(reportedCalls=self.input.calls, reportedTokens=self.input.tokens, complete=complete)
@@ -79,7 +56,7 @@ class LiveRun(Response):
                 result = await self.invoke(self.input.turns[0], self.progress, self.input)
                 self.accepting = False
                 final = self.finish(self.input.turns[result["revision"]], result, len(self.input.turns) > 1)
-                self.done(final, complete=True)
+                self.done(final, complete=not result.get("interrupted", False))
         except (ServiceError, TimeoutError) as exc:
             self.events.put_nowait(("error", {"status": getattr(exc, "status", 504),
                                               "message": str(exc) or "本次运行超时。"}))

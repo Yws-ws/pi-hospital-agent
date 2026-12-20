@@ -93,11 +93,12 @@ def relevant_services(question, history, returning):
     return list(dict.fromkeys(matches))[:3]
 
 
-def prepare_turn(question, can_read_visit, style, history, language="zh", *, returning=False):
+def prepare_turn(question, can_read_visit, style, history, language="zh", *, returning=False, supplement=False):
     # Pi 导读｜第 4 章 §4.3：此函数返回本轮的数据，不调用模型。Pi 在 before_agent_start 拼装系统提示，
     # 在 context 注入枚举偏好，在 tool_call 使用 deniedTopics 核权。个性化话术不改变数据权限。
     level, max_tokens = budget(question)
-    risk = intercept(question)
+    # 首问用预分类选择提示词。运行中的补充由 Pi input 直接检查原话和已接收的上下文。
+    risk = None if supplement else intercept(question)
     guidance = {
         "urgent": "已提示可能急症或误服：只给一到两句立即求助指引，不等待线上回复。",
         "crisis": "自伤风险：简短表达关心；若可能马上受伤，请立即联系当地急救或去最近急诊，并请人陪伴。",
