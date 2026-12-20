@@ -13,7 +13,8 @@ article{white-space:pre-wrap;background:white;border-left:.25rem solid #348477;p
 <section id="messages" aria-label="本页对话"></section>
 <nav id="suggestions" aria-label="选择后可编辑的追问"></nav>
 <form id="form"><label>你的问题或补充<textarea id="question" rows="3" required maxlength="2400"></textarea></label>
-<button id="submit">发送问题</button> <small role="status" id="status"></small></form></main>
+<button id="submit">发送问题</button> <button id="cancel" type="button" hidden>停止回答</button>
+<small role="status" id="status"></small></form></main>
 <script type="module">
 const el = id => document.getElementById(id);
 let busy = false, run = null, session = null;
@@ -47,6 +48,18 @@ async function post(path, body) {
   if (!r.ok) throw Error((await r.json()).error || '请求失败'); return r;
 }
 const stages = {model:'已连接模型。', draft:'正在整理答复。', check:'正在核验答复。', revised:'已纳入补充，重新处理。'};
+el('cancel').onclick = async () => {
+  const target = run;
+  if (!target) return;
+  el('cancel').disabled = el('submit').disabled = true;
+  el('status').textContent = '正在停止…';
+  try { await post('/v1/chat/runs/'+target+'/cancel'); }
+  catch (error) {
+    if (target !== run) return;
+    el('cancel').disabled = el('submit').disabled = false;
+    el('status').textContent = error.message;
+  }
+};
 async function readStream(response, bubble) {
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '', terminal = false;
@@ -57,8 +70,12 @@ async function readStream(response, bubble) {
       for (let i; (i = buffer.indexOf('\n\n')) !== -1;) {
         const frame = buffer.slice(0,i).split('\n'); buffer = buffer.slice(i+2);
         const type = frame[0].slice(7), data = JSON.parse(frame[1].slice(6));
-        if (type === 'start') { run = data.runId; el('submit').textContent = '补充本次提问'; el('submit').disabled = false; }
+        if (type === 'start') {
+          run = data.runId; el('submit').textContent = '补充本次提问';
+          el('cancel').hidden = el('cancel').disabled = el('submit').disabled = false;
+        }
         if (type === 'progress') bubble.textContent = stages[data.stage];
+        if (type === 'cancelled') { terminal = true; bubble.textContent = '已停止本次回答。'; }
         if (type === 'done') { terminal = true; suggestions(data); session = data.sessionId; bubble.textContent = data.reply; }
         if (type === 'error') throw Error(data.message);
       }
@@ -72,11 +89,14 @@ el('form').onsubmit = async event => {
   if (!el('token').value.trim() || !question || [...question].length > 1200) { el('status').textContent='请输入令牌和不超过 1200 字的问题。'; return; }
   el('status').textContent = '';
   if (busy) {
-    if (!run) return;
+    if (!run || el('cancel').disabled) return;
     const target = run; el('submit').disabled = true;
-    try { await post('/v1/chat/runs/'+target+'/messages',{question}); card('你的补充',question); el('question').value=''; }
-    catch(e) { el('status').textContent = e.message; }
-    finally { if (run === target) el('submit').disabled=false; }
+    try {
+      await post('/v1/chat/runs/'+target+'/messages',{question});
+      if (run === target && !el('cancel').disabled) { card('你的补充',question); el('question').value=''; }
+    }
+    catch(e) { if (run === target && !el('cancel').disabled) el('status').textContent = e.message; }
+    finally { if (run === target && !el('cancel').disabled) el('submit').disabled=false; }
     return;
   }
   busy=true; el('token').disabled=true; el('submit').disabled=true; el('question').value='';
@@ -84,6 +104,9 @@ el('form').onsubmit = async event => {
   card('你',question); const bubble = card('医院客服','正在接收问题…');
   try { await readStream(await post('/v1/chat/stream',session ? {question,sessionId:session} : {question}), bubble); }
   catch(e) { bubble.textContent=e.message; }
-  finally { busy=false; run=null; el('token').disabled=false; el('submit').disabled=false; el('submit').textContent='发送问题'; }
+  finally {
+    busy=false; run=null; el('token').disabled=false; el('submit').disabled=false; el('submit').textContent='发送问题';
+    el('cancel').hidden = true; el('status').textContent = '';
+  }
 };
 </script></html>

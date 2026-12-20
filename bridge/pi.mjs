@@ -1,4 +1,4 @@
-// stdin 首帧建立会话，后续每行投递一次 steer。stdout 回传入队回执、进度、用量和最终结果。
+// stdin 首帧建立会话，后续每行投递补充或取消指令。stdout 回传回执、进度、用量和最终结果。
 import { createInterface } from "node:readline";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { DEEPSEEK_MODELS } from "@earendil-works/pi-ai/providers/deepseek.models";
@@ -42,6 +42,7 @@ async function run(turn, commands, input) {
   let revision = 0;
   let active = turn;
   let accepting = !turn.localTopic;
+  let cancelled = false;
   const cwd = process.cwd();
   // Pi 导读｜第 2、3 章：用内存凭据和服务端指定的模型名，不从开发机的 models.json 选模型。
   const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null });
@@ -184,6 +185,7 @@ async function run(turn, commands, input) {
       // Pi 追问｜agent_settled：等本次运行的工具调用全部结束，再决定回复及跨轮标记。
       // 这个事件不改 SDK 消息；它生成项目自己的回复计划。Python 不再二次挑选追问。
       pi.on("agent_settled", () => {
+        if (cancelled) return;
         const local = ["urgent", "crisis", "medication", "restricted", "denied", "my_visit"].find(id => selected.has(id));
         if (local) {
           replyPlan = { topics: [local], pendingClarification: null, reply: null };
@@ -212,7 +214,7 @@ async function run(turn, commands, input) {
   const stream = session.agent.streamFunction;
   session.agent.streamFunction = (model, context, options) => {
     if (plan && !compactedHistory) throw Error("历史压缩必须由本地钩子完成。");
-    if ((modelCalls && !awaitingAnswer()) || turn.localTopic || inputTooLong) throw Error("本轮禁止继续调用模型。");
+    if (cancelled || (modelCalls && !awaitingAnswer()) || turn.localTopic || inputTooLong) throw Error("本轮禁止继续调用模型。");
     modelCalls++;
     // before_agent_start 对一次 prompt 只触发一次；steer 后在这次出站快照换上重新核权的提示词。
     if (revision) context = { ...context, systemPrompt: turn.systemPrompt + "\n" + active.dynamicPrompt };
@@ -232,10 +234,18 @@ async function run(turn, commands, input) {
   // Pi 导读｜第 6 章 §4：subscribe 观察预算与实际用量，不能修改已经发送的 level / max_tokens，也收不到 input/context。
   // 第 3 章 §4.4：患者页面只看阶段变化。绝不跨进程传 partial、delta、args 或 thinking。
   const emitted = new Set();
+  let reader, inputError;
   const unsubscribe = session.subscribe(event => {
+    // 只在首问真正启动后消费管道，防止启动期间的补充另开一个 Agent 循环。
+    if (event.type === "agent_start" && !reader) {
+      reader = receiveSteering().catch(error => {
+        inputError = error;
+        return stop();
+      });
+    }
     // 最后一个 turn 即将退出时封口。已退出的 Pi 循环不会主动消费新 steer。
     if (event.type === "turn_end" && revision === policies.length - 1 && !awaitingAnswer()) accepting = false;
-    if (turn.progress) {
+    if (turn.progress && !cancelled) {
       const stage = event.type === "message_start" && event.message.role === "assistant" ? "model"
         : event.type === "message_update" && ["text_delta", "toolcall_delta"].includes(event.assistantMessageEvent?.type) ? "draft"
         : event.type === "tool_execution_start" ? "check" : null;
@@ -254,11 +264,20 @@ async function run(turn, commands, input) {
       }
     }
   });
-  let inputError;
+  async function stop() {
+    accepting = false;
+    cancelled = true;
+    // Pi F04：清掉待消费的补充，再打断在途模型调用并等待会话空闲。
+    session.clearQueue();
+    await session.abort();
+  }
+
   async function receiveSteering() {
     for await (const line of commands) {
+      const command = JSON.parse(line);
+      if (command.cancel === true) return stop();
       if (!accepting) { writeFrame({ accepted: false }); continue; }
-      const { text, policy } = JSON.parse(line);
+      const { text, policy } = command;
       // 教材第 3 章 / skill F05：只 prompt 首问。steer 把补充交给同一个
       // AgentSession。Pi 在调用之间取出队列；all 模式一次消费已到达的补充。
       // steer 不经过 input 钩子，Python 已核对长度、风险和本轮权限。
@@ -268,20 +287,16 @@ async function run(turn, commands, input) {
       writeFrame({ accepted: true });
     }
   }
-  let reader;
   try {
     // compact() 会先 abort 当前运行，所以先恢复和压缩，再开放 steer 并 prompt 首问。
     if (plan) {
       compactedHistory = (await session.compact()).details;
     }
     replayedUsers = session.state.messages.filter(m => m.role === "user").length;
-    reader = receiveSteering().catch(error => {
-      inputError = error;
-      if (accepting) return session.abort();
-    });
     await session.prompt(turn.question, { expandPromptTemplates: false });
     accepting = false;
     if (inputError) throw inputError;
+    if (cancelled) return { cancelled: true };
     if (inputTooLong) throw Object.assign(Error("提问超长。"), { status: 413, limit: "question" });
     const last = session.state.messages.at(-1);
     if (!selected.size && ["error", "aborted"].includes(last?.stopReason)) throw Error("模型调用失败。");

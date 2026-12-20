@@ -1,4 +1,4 @@
-"""One Pi session per request. Streaming requests keep stdin open for steering."""
+"""One Pi session per request. Keep stdin open for cancellation and streaming input."""
 import asyncio
 import json
 import os
@@ -79,9 +79,7 @@ async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None, steerin
         encoded = (json.dumps(first, ensure_ascii=False) + "\n").encode("utf-8")
         proc.stdin.write(encoded)
         await proc.stdin.drain()
-        if steering is None:
-            proc.stdin.close()
-        else:
+        if steering is not None:
             steering.writer = proc.stdin
             steering.ready.set()
         data = None
@@ -101,7 +99,7 @@ async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None, steerin
                 data = frame
                 if steering:
                     steering.close()
-                    proc.stdin.close()
+                proc.stdin.close()
             else:
                 raise ValueError("Invalid Pi frame")
         await proc.wait()
@@ -149,8 +147,15 @@ async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None, steerin
             except OSError:
                 pass
         if proc is not None and proc.returncode is None:
+            # 取消按钮、HTTP 断连和超时共用控制帧。让 Pi 先清空队列、停止推理并释放会话。
             try:
-                proc.kill()
-            except ProcessLookupError:
+                async with asyncio.timeout(2):
+                    await proc.communicate(None if proc.stdin.is_closing() else b'{"cancel":true}\n')
+            except (TimeoutError, OSError):
                 pass
-            await proc.communicate()
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()

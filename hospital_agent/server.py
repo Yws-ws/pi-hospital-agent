@@ -137,6 +137,15 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
         await state.live.offer(body.question)
         return {"accepted": True}
 
+    @app.post("/v1/chat/runs/{run_id}/cancel", status_code=202)
+    async def cancel_run(run_id: str, request: Request):
+        live = states[authenticate(request)].live
+        if not live or live.id != run_id:
+            raise ServiceError(404, "运行不存在或已结束。")
+        # 停止操作不消耗查询额度，达到限流阈值时仍可取消。
+        live.cancel()
+        return {"accepted": True}
+
     @app.post("/v1/chat/stream")
     @app.post("/v1/chat")
     async def chat(request: Request):

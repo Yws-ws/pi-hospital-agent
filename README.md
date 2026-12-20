@@ -176,6 +176,7 @@ flowchart TD
 | 什么时候 | 项目实际执行什么 |
 | --- | --- |
 | 首问进入 | `POST /v1/chat/stream` 使用与普通接口相同的鉴权和输入模型，返回 SSE。首帧 `start` 给出临时 `runId`；页面为这次运行创建一条助手消息。 |
+| 停止回答 | 网页点“停止回答”，或同一账户调用 `POST /v1/chat/runs/{runId}/cancel`（无需请求体）。202 表示已接收，等待原 SSE 的 `cancelled` 终帧。不扣查询额度。其他账户、未知或已释放的运行返回 404，已封口返回 409。 |
 | 模型运行时补充 | 同一账户向 `POST /v1/chat/runs/{runId}/messages` 发送 `{"question":"补充内容"}`。普通补充在 Pi 确认入队后返回 202。其他账户或已释放的运行返回 404，已封口的运行返回 409。 |
 | 到达下一次模型调用的边界 | `steeringMode: "all"` 让 Pi 把已到达的一批补充按顺序作为独立 user 消息送给下一次模型调用。Python 按首问和补充计算新预算，收回首问的一次性预约授权。Pi 的 `context` 钩子在消息实际进入上下文时切换策略，丢弃上一遍的候选答复。 |
 | 命中风险 | 原生 `steer` 不触发 `input` 钩子。Python 检查每条补充以及它与前文的组合；命中本地规则就直接取消在途工作并返回固定话术。模型工具识别出安全主题时，适配器用 `session.clearQueue()` 清空普通补充，保留安全结果。 |
@@ -188,6 +189,10 @@ flowchart TD
 截图中的“先放空壳、再原地替换”在页面上对应 **一条助手气泡**，而不是每个 token 新增一条消息。本项目的患者正文是工具参数里的 `reply`，不是可直接展示的自由文本。因此流式展示的是**真实进度，不是未经核验的逐字医疗正文**。工具参数、思考、模型草稿都不进入进度帧；公开正文通过服务端检查或受保护分支本地核权后才整体替换。这些检查不是临床或事实准确性的保证。
 
 **运行边界。** 每个账户仍只允许一个活动运行；一次运行最多三条普通补充，合并后的提问最多 1,200 个 Unicode 码点，整次处理共用 45 秒期限。仅最终采纳的结果写入跨轮会话。SSE 的 `done.modelCalls/totalTokens` 描述最终一遍，`done.runUsage` 汇总收到完整结果的各遍调用和用量；取消或失败的调用没有可靠用量时 `complete=false`，不能当成零费用。断开页面会取消任务并丢弃队列，不自动重连或重播患者消息。反向代理须允许 SSE、关闭响应缓冲并使读取超时大于运行期限；进程内队列仅适用于当前单 worker 部署。
+
+**停止时 Pi 做什么？** [live.py](hospital_agent/live.py) 封住新投递，取消当前桥接任务。[bridge.py](hospital_agent/bridge.py) 通过同一条 stdin 管道写入控制帧 `{"cancel":true}`。[pi.mjs](bridge/pi.mjs) 先 `session.clearQueue()` 清掉排队的插话，再 `await session.abort()` 等本次运行停止，最后解除订阅并 `session.dispose()`。HTTP 断连和超时也会走这条清理路径。子进程未能在 2 秒内退出或管道异常时，Python 才强制回收。参见 [skill F04](.agents/skills/dg-piagent/references/scenarios/F04-abort-session.md)。
+
+取消不提交草稿、偏好或历史，也不取消预约。网页保留上次成功的 `sessionId`。终帧 `cancelled` 只包含 `runId` 和不完整的 `runUsage`，不承诺上游未产生用量。
 
 `GET /healthz` 返回进程健康状态。`POST /v1/chat` 使用 `Authorization: Bearer <账户令牌>` 和 `Content-Type: application/json`。除 `question` 外，其余字段均可省略。
 

@@ -4,6 +4,7 @@ import json
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 from hospital_agent.bridge import run_pi
 from hospital_agent.server import create_app
@@ -98,6 +99,41 @@ class RunTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("旧草稿", str(self.frames))
         self.assertEqual(sum(name == "done" for name, _ in self.frames), 1)
         self.assertEqual(await self.offer("迟到"), 404)
+
+    async def test_cancel_aborts_native_session_and_drops_queued_input(self):
+        # 模拟上游一直不回包。捕获子进程正常结束时的控制帧，避免把强杀误认为原生 abort 成功。
+        create = asyncio.create_subprocess_exec
+        replies = []
+
+        async def observe(*args, **kwargs):
+            child = await create(*args, **kwargs)
+            communicate = child.communicate
+
+            async def capture(data=None):
+                out, err = await communicate(data)
+                # 上游可能已经送出进度帧，只检查进程退出码与最后的终帧。
+                replies.append((child.returncode, json.loads(out.splitlines()[-1]) if out else None))
+                return out, err
+
+            child.communicate = capture
+            return child
+
+        with patch("asyncio.create_subprocess_exec", observe):
+            await self.start()
+            path = self.path.replace("/messages", "/cancel")
+            self.assertEqual((await post(self.app, who=2, path=path))[0], 404)
+            self.assertEqual((await post(self.app, who=1, path=path + "-wrong"))[0], 404)
+            self.assertEqual(await self.offer("我坐轮椅"), 202)
+            self.assertEqual((await post(self.app, who=1, path=path))[0], 202)
+            await asyncio.wait_for(self.task, 6)
+        self.assertEqual(replies, [(0, {"cancelled": True})])
+        self.assertEqual([name for name, _ in self.frames if name != "progress"], ["start", "cancelled"])
+        self.assertFalse(self.frames[-1][1]["runUsage"]["complete"])
+        self.assertNotIn("reply", self.frames[-1][1])
+        self.assertEqual(len(self.upstream.payloads), 1)
+        self.assertEqual((await post(self.app, who=1, path=path))[0], 404)
+        self.resume.set()
+        self.assertEqual((await post(self.app, {"question": "怎么停车"}, who=1))[0], 200)
 
     async def test_risk_preempts_without_waiting(self):
         await self.start()

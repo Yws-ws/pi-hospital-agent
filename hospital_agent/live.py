@@ -26,6 +26,16 @@ class LiveRun(Response):
         self.events = asyncio.Queue()
         self.events.put_nowait(("start", {}))
 
+    def cancel(self):
+        if not self.accepting or self.input.closed:
+            raise ServiceError(409, "本次答复已封口。")
+        self.accepting = False
+        self.input.close()
+        # run_pi 在取消清理时通知同一 Pi 会话，最终不走 finish，不写入历史。
+        if self.worker:
+            self.worker.cancel()
+        self.events.put_nowait(("cancelled", {}))
+
     async def offer(self, text):
         if not self.accepting or self.input.closed:
             raise ServiceError(409, "本次答复已封口，请另起一轮。")
@@ -82,14 +92,18 @@ class LiveRun(Response):
     async def __call__(self, scope, receive, send):
         async def stream():
             await send({"type": "http.response.start", "status": 200, "headers": self.raw_headers})
-            # 风险补充可能早于首帧；这时本地答复已就绪，无需启动 Pi。
             if not self.input.closed:
                 self.worker = asyncio.create_task(self.run())
             try:
                 while True:
                     event, data = await self.events.get()
+                    if event == "cancelled":
+                        if self.worker:
+                            await asyncio.gather(self.worker, return_exceptions=True)
+                        data["runUsage"] = dict(reportedCalls=self.input.calls, reportedTokens=self.input.tokens,
+                                                complete=False)
                     frame = f"event: {event}\ndata: {json.dumps(dict(data, runId=self.id), ensure_ascii=False)}\n\n"
-                    last = event in ("done", "error")
+                    last = event in ("done", "error", "cancelled")
                     await send({"type": "http.response.body", "body": frame.encode(), "more_body": not last})
                     if last:
                         return
