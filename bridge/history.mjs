@@ -15,9 +15,9 @@ export function restoreHistory(manager, turn, toolParameters) {
   const records = turn.exchanges ?? [];
   // 资料缺项等答复不会生成可回放的问答。即使两轮都已归档，首问仍可作为分支起点。
   if (turn.localTopic || (!records.length && !turn.returnTo)) return null;
-  // 第 8 章 §六：每次请求重建一棵有界的内存树。首问只取服务端筛选出的目录 ID、意图词和追问码。
-  const root = turn.returnTo && manager.appendCustomMessageEntry("hospital-first-subject",
-    "首次公开咨询：" + JSON.stringify(turn.returnTo), false);
+  // 第 8 章 §六：用已校验的首问或点名的旧目标作为本次内存树的根。
+  const root = turn.returnTo && manager.appendCustomMessageEntry("hospital-public-subject",
+    (turn.returnLabel ?? "首次公开咨询") + "：" + JSON.stringify(turn.returnTo), false);
   const texts = records.map(({ question, answer }) => ["历史公开问答\n问：" + question, "已核实的历史答复：" + answer]);
   const starts = records.map(({ topics, askedAbout }, i) => {
     const id = manager.appendMessage({ role: "user", content: [{ type: "text", text: texts[i][0] }], timestamp: Date.now() });
@@ -32,7 +32,7 @@ export function restoreHistory(manager, turn, toolParameters) {
     return null; // 旧路径已退出模型上下文，无需再次生成压缩摘要。
   }
 
-  const requestBytes = bytes([turn.systemPrompt, turn.dynamicPrompt, turn.question, toolParameters, texts]);
+  const requestBytes = bytes([turn.systemPrompt, turn.dynamicPrompt, turn.question, toolParameters, texts, turn.memory]);
   if (requestBytes < 0.8 * MAX_INPUT_BYTES && bytes(texts) < 0.8 * HISTORY_BYTES) return null;
 
   // 第 9 章 §三：Pi 从尾部反向累计 token。多保留答复之前的一个 token，

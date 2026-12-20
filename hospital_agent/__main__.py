@@ -45,9 +45,11 @@ def main():
     port = int(os.getenv("PORT", "3100"))
     if args.command == "serve":
         import uvicorn
+        from .memory import summarize_public
         from .server import create_app
 
-        app = create_app(accounts, os.getenv("DEEPSEEK_API_KEY"), os.getenv("DEEPSEEK_MODEL") or "deepseek-flash")
+        app = create_app(accounts, os.getenv("DEEPSEEK_API_KEY"), os.getenv("DEEPSEEK_MODEL") or "deepseek-flash",
+                         memory_model=summarize_public if os.getenv("HOSPITAL_MEMORY_LLM", "1") == "1" else None)
         config = uvicorn.Config(app, host=os.getenv("HOST") or "127.0.0.1", port=port, workers=1,
                                 timeout_graceful_shutdown=48)
         # asyncio.run uses the native subprocess-capable event loop on Windows.

@@ -8,7 +8,8 @@ from .policy import DIRECTORY
 # names, identifiers and patient narratives fall back to public directory titles.
 _PUBLIC_QUESTION = re.compile(
     r"(?:(?:请问|请|门诊|服务台|周六|周日|午间|几点|开门|开放|吗|在哪里|哪里|怎么|如何|走|"
-    r"去|从|进|东门|入口|坡道|无障碍|轮椅|停车|已经挂好了|还没挂号|挂号|报到|医保|费用|药房|儿科|口腔科|全科|号源|"
+    r"去|从|进|东门|入口|坡道|无障碍|轮椅|停车|有没有|可以|代步|设备|的|借用?|不用|爬楼梯|路线|"
+    r"已经挂好了|还没挂号|挂号|报到|医保|费用|药房|儿科|口腔科|全科|号源|"
     r"\b(?:where|when|is|are|the|on|open|saturday|at|noon|clinic|entrance|ramp|wheelchairs?|parking|desk|pharmacy)\b)| )+",
     re.IGNORECASE)
 _CLAUSES = re.compile(r"[。！？!?；;，,\n]+|\.(?=\s|$)")

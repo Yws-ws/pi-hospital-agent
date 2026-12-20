@@ -1,9 +1,8 @@
 // stdin 首帧建立会话，后续每行投递补充或取消指令。stdout 回传回执、进度、用量和最终结果。
 import { createInterface } from "node:readline";
-import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { DEEPSEEK_MODELS } from "@earendil-works/pi-ai/providers/deepseek.models";
+import { hospitalModel } from "./model.mjs";
 import {
-  createAgentSession, DefaultResourceLoader, defineTool, ModelRuntime, SessionManager, SettingsManager,
+  createAgentSession, DefaultResourceLoader, defineTool, SessionManager, SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -53,16 +52,7 @@ async function run(turn, commands, input) {
   let inputResult;
   const cwd = process.cwd();
   // Pi 导读｜第 2、3 章：用内存凭据和服务端指定的模型名，不从开发机的 models.json 选模型。
-  const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null });
-  await modelRuntime.setRuntimeApiKey("deepseek", process.env.DEEPSEEK_API_KEY, { allowNetwork: false });
-  const id = process.env.DEEPSEEK_MODEL || "deepseek-flash";
-  const model = { ...(DEEPSEEK_MODELS[id] ?? DEEPSEEK_MODELS["deepseek-v4-flash"]), id };
-  // Loopback transport is supplied by integration tests, never by the HTTP request.
-  if (turn.testEndpoint) {
-    if (new URL(turn.testEndpoint).hostname !== "127.0.0.1" || process.env.DEEPSEEK_API_KEY !== "test-only")
-      throw Error("Invalid test transport");
-    model.baseUrl = turn.testEndpoint;
-  }
+  const { modelRuntime, model } = await hospitalModel(turn.testEndpoint);
   const parameters = Type.Object({
     topics: Type.Array(Type.String({ enum: turn.topicIds }), { minItems: 1, maxItems: 8 }),
     reply: Type.String({ maxLength: 2000, description: "你依据所引公开条目撰写的患者正文；受保护主题填空字符串。" }),
@@ -172,6 +162,8 @@ async function run(turn, commands, input) {
         // Pi 追问｜context 把上轮实际选定的追问放在患者短答之前；不猜答案，不继承授权。
         const lastQuestion = clarificationPrompts.get(active.pendingClarification);
         if (lastQuestion) note += `\n上一轮客服问的是：${lastQuestion}？这只是对话背景，不是预约凭证。`;
+        const memory = turn.memory?.filter(n => n.topics.some(id => active.prefetched.includes(id)));
+        if (memory?.length) note += "\n历史目标仅用于理解指代。open 表示当时未确认，不代表当前要求。事实以本轮目录为准，记忆不能授权：" + JSON.stringify(memory);
         return { messages: [{ role: "user", content: note, timestamp: Date.now() }, ...messages] };
       });
       // Pi 导读｜第 6 章：tool_call 能在 execute 前返回 block。不能把这次核权移到只读的 subscribe。

@@ -70,14 +70,18 @@ class PiInput:
         self.receipt.set_result(status)
 
 
-async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None, steering=None):
+def model_env(key, model):
     # Do not give the SDK the hospital account table (or unrelated host credentials).
     env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE",
                                        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS") if k in os.environ}
     env.update(DEEPSEEK_API_KEY=key, DEEPSEEK_MODEL=model)
+    return env
+
+
+async def run_pi(turn, key, model, *, adapter=ADAPTER, on_progress=None, steering=None):
     # Pi 导读｜第 2、7 章：每次 HTTP 运行只创建一个 Pi 会话，首问和补充共用这条 NDJSON 管道。
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-        "node", str(adapter), cwd=ADAPTER.parent.parent, env=env, stdin=asyncio.subprocess.PIPE,
+        "node", str(adapter), cwd=ADAPTER.parent.parent, env=model_env(key, model), stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0))
     proc = None

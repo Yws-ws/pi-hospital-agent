@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .bridge import ServiceError, run_pi
 from .history import first_subject, fold_history, public_exchange, returns_to_first
 from .live import LiveRun
+from .memory import PublicMemory
 from .policy import DIRECTORY, LOCAL_TOPICS, MAX_QUESTION_CHARS, local_reply, prepare_turn, public_reply_allowed, resolve_reply_style
 
 log = logging.getLogger("uvicorn.error")
@@ -39,6 +40,7 @@ class Chat:
     archive: dict
     exchanges: list[dict]
     until: float
+    memory: PublicMemory
     first_public: dict | None = None
     pending_clarification: str | None = None  # 只记客服问了哪一项，不记患者回答、病情或预约明细。
 
@@ -90,7 +92,7 @@ async def complete_turn(request, bridge_call, deadline):
         await asyncio.gather(worker, disconnect, return_exceptions=True)
 
 
-def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline=45):
+def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline=45, memory_model=None):
     if not key or not key.strip():
         raise ValueError("请配置 DEEPSEEK_API_KEY。")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -156,6 +158,8 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
             raise ServiceError(409, "该账户有正在进行的查询。")
         now = charge(state)
         if state.chat and now >= state.chat.until:
+            if state.chat.memory.task:
+                state.chat.memory.task.cancel()
             state.chat = None
         previous = state.chat if body.sessionId else None
         if body.sessionId and (not previous or previous.id != body.sessionId):
@@ -166,21 +170,25 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
         exchanges = previous.exchanges if previous else []
         history = fold_history(older, exchanges)
         first = previous.first_public if previous else None
+        memory = previous.memory if previous else PublicMemory()
         patient = accounts[token]
 
         def prepare(question, revised=False):
             revisit = returns_to_first(question)
-            target = first if revisit else None
+            target = (memory.first or first) if revisit else memory.recall(question)
             turn = prepare_turn(question, patient is not None and body.includeMyVisit and not revised, style,
                                 target["topics"] if target else history["answeredPublicTopics"], language,
                                 returning=bool(target), supplement=revised)
             if target and not turn["localTopic"]:
                 turn["returnTo"] = target
+                turn["returnLabel"] = "首次公开咨询" if revisit else "此前公开咨询"
                 focus = target["focus"] or target["topics"] or [target["askedAbout"]]
-                turn["dynamicPrompt"] += "\n患者要回到首次公开咨询。当前关注：" + "、".join(focus) + "。分支摘要仅供背景。"
+                turn["dynamicPrompt"] += f"\n患者要回到{turn['returnLabel']}。当前关注：" + "、".join(focus) + "。分支摘要仅供背景。"
             elif revisit and not first:
                 turn["dynamicPrompt"] += "\n本会话没有可回顾的公开问题，请患者再说明想问的事项。"
-            turn["pendingClarification"] = previous.pending_clarification if previous and not revisit else None
+            elif not turn["localTopic"]:
+                turn["memory"] = [n for n in memory.recent if set(n["topics"]).intersection(turn["prefetched"])][-2:]
+            turn["pendingClarification"] = previous.pending_clarification if previous and not (revisit or target) else None
             turn["exchanges"] = exchanges if not turn["localTopic"] else []
             turn["archive"] = older
             if older.get("askedAbout") and not target:
@@ -218,19 +226,33 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
                 raise ServiceError(502, "历史摘要校验失败。")
             archive = archive if compacted else older
             recent = exchanges[count:]
+            retiring = exchanges[:count]
             subject = first
+            batch = []
             if mode == "model" and (sources or result["pendingClarification"]):
                 if turn.get("returnTo"):
                     # 新分支只续写本轮；离开的问答退为有界的公开主题，不能继承授权和待答状态。
                     archive, recent = history, []
+                    retiring = exchanges[:]
                 if subject is None:
                     subject = first_subject(turn["question"], sources, result["pendingClarification"])
-                recent.append(public_exchange(turn["question"], reply, sources, language, result["pendingClarification"]))
+                exchange = public_exchange(turn["question"], reply, sources, language, result["pendingClarification"])
+                recent.append(exchange)
+                retiring.extend(recent[:-2])
                 archive = fold_history(archive, recent[:-2])
                 recent = recent[-2:]
+                if first is None:
+                    batch = [exchange]
+            # 公开问答退出回放窗口时合并处理同一窗口中尚未提交的记录，最多两条。
+            if any(e["topics"] and not e.get("submitted") for e in retiring):
+                batch = exchanges
+            if not previous and state.chat and state.chat.memory.task:
+                state.chat.memory.task.cancel()
             state.chat = Chat(previous.id if previous else str(uuid4()), saved_style, language, archive, recent,
-                              time.monotonic() + 1800, first_public=subject, pending_clarification=result["pendingClarification"])
+                              time.monotonic() + 1800, memory, first_public=subject, pending_clarification=result["pendingClarification"])
+            memory_status = memory.schedule(batch, first is None, memory_model, key, model, request.state.request_id)
             return dict(sessionId=state.chat.id, simulated=True, replyMode=mode, replyStyle=reply_style, reply=reply, sources=sources,
+                        memoryStatus=memory_status,
                         reasoning="local" if turn["localTopic"] else turn["level"],
                         modelCalls=result["modelCalls"], totalTokens=result["totalTokens"], historyCompacted=compacted)
 
