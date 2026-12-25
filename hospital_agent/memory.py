@@ -8,20 +8,10 @@ import subprocess
 from dataclasses import dataclass, field
 
 from .bridge import ADAPTER, model_env
-from .policy import DIRECTORY, SERVICE_HINTS
+from .policy import SERVICE_HINTS, intercept
+from .retrieval import GOALS, REVISIT, named_goals
 
 log = logging.getLogger("uvicorn.error")
-
-# 允许同一目录下有多种目标。模型负责挑选、排序和判断哪些已回答，不能自由写入病人信息。
-GOALS = {
-    **{k: [entry["title"]] for k, entry in DIRECTORY.items()},
-    "travel": ["轮椅借用", "无障碍坡道", "停车位置", "医院入口"],
-    "registration": ["挂号流程", "报到流程"],
-    "insurance": ["医保结算", "挂号费用"],
-    "pharmacy": ["药房位置", "药师服务时间"],
-    **{k: [DIRECTORY[k]["title"], name + "位置"]
-       for k, name in (("pediatrics", "儿科"), ("dental", "口腔科"), ("general", "全科"))},
-}
 
 
 async def summarize_public(records, key, model, *, test_endpoint=None):
@@ -70,21 +60,37 @@ class PublicMemory:
     recent: list[dict] = field(default_factory=list)
     task: asyncio.Task | None = None
 
-    def recall(self, question):
-        if not re.search(r"回到|再说|继续说|再讲|之前的|回头说|\bback to\b|\brevisit\b", question, re.I):
+    def recall(self, question, search=None):
+        if not REVISIT.search(question) or intercept(question) or re.search(r"预约|病历|身份证|appointment", question, re.I):
             return None
-        # 点名时才分叉。轮椅和停车虽然同属 travel，也不能用其中一个目标替代另一个。
         notes = [*reversed(self.recent), *([self.first] if self.first else [])]
-        named = {goal for choices in GOALS.values() for goal in choices if goal in question}
-        if named:
-            # “药师服务时间”包含“服务时间”，只取更具体的名称。
-            named = {g for g in named if not any(g != other and g in other for other in named)}
-            return next((n for n in notes if named.issubset(n["focus"])), None)
-        keys = {k for k, pattern in SERVICE_HINTS.items() if re.search(pattern, question, re.I)}
-        if len(keys) == 1:
-            key = keys.pop()
-            return next((n for n in notes if key in n["topics"] and
-                         (len(GOALS[key]) == 1 or any(g[:2] in question for g in n["focus"]))), None)
+        if not notes:
+            return None
+        named = named_goals(question)
+        if not named:
+            keys = {k for k, pattern in SERVICE_HINTS.items() if re.search(pattern, question, re.I)}
+            if len(keys) > 1:
+                return None
+            query = REVISIT.sub("", question).strip(" ，。！？?!")
+            if search and 3 <= len(query) <= 80:
+                try:
+                    goal = search(query)
+                except Exception:
+                    log.warning("memory_search mode=labels reason=encoding_failed")
+                    goal = None
+                if goal:
+                    named = {goal}
+            if not named and keys:
+                key = keys.pop()
+                named = {g for g in GOALS[key] if len(GOALS[key]) == 1 or g[:2] in question}
+        if not named:
+            return None
+        # 模型选出的是公开目标。只能找回本会话中实际存在的目标，不能用第二名顶替。
+        note = next((n for n in notes if named.issubset(n["focus"])), None)
+        if note and len(note["focus"]) > len(named):
+            return dict(note, topics=[k for k in note["topics"] if named.intersection(GOALS[k])],
+                        **{k: [g for g in note[k] if g in named] for k in ("focus", "answered", "open")})
+        return note
 
     def schedule(self, records, first, generate, key, model, request_id):
         if not generate:

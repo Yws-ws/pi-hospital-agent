@@ -2,7 +2,9 @@
 
 一个由 Python 3.12 / FastAPI 提供 HTTP 接口、通过 Pi SDK 0.83.0 调用 DeepSeek 的中英双语医院客服。普通咨询的正文由真实模型根据公开资料生成。响应中的 `simulated: true` 仅指医院、地址、费用、排班和预约是虚构样本，不指模型。`replyMode: "model"` 才表示患者看到的是本轮模型写的正文。
 
-**记忆模型实验分支** `codex/hospital-memory-llm` 基于 `660e9d3`。详见[整体架构、十轮操作示例和项目亮点](docs/memory-llm.md)。`serve` 默认开启独立摘要调用，会额外产生模型用量。在启动前设置 `$env:HOSPITAL_MEMORY_LLM="0"` 可只用本地历史策略。
+**记忆检索实验分支** `codex/hospital-memory-retrieval` 基于 `871363a`。详见[整体架构、十轮操作示例和项目亮点](docs/memory-llm.md)。`serve` 默认开启独立摘要调用，会额外产生模型用量。在启动前设置 `$env:HOSPITAL_MEMORY_LLM="0"` 可只用本地历史策略。
+
+“回到之前的代步设备”可以通过别名找回本会话的“轮椅借用”。[可选的本地向量检索](docs/memory-llm.md#本地向量检索)还能识别“辅助出行的器具”等未列入词表的表达。服务启动时只读本机模型缓存，缺少依赖或权重时保留名称与别名检索。
 
 ## 本地运行
 
@@ -84,6 +86,7 @@ flowchart TD
 | [hospital_agent/history.py](hospital_agent/history.py) · [bridge/history.mjs](bridge/history.mjs) | 筛选公开问答，恢复首问主题，按整轮压缩或切换路径 | 第 8、9 章，`appendMessage`、`appendCustomMessageEntry`、`branchWithSummary`、`session.compact()` 和 skill G02 |
 | [hospital_agent/memory.py](hospital_agent/memory.py) · [bridge/memory.mjs](bridge/memory.mjs) · [bridge/model.mjs](bridge/model.mjs) | 首问和旧问答分批提取目标，校验后供后续请求使用。两个进程复用模型配置代码，分别持有运行时 | `ModelRuntime.completeSimple` 生成 JSON，`pi.on("context")` 读取相关记忆，参见 skill G03 |
 | [tests/test_memory.py](tests/test_memory.py) | 覆盖十轮回访、分批、隔离、失败回退和流式响应 | 本地模拟上游，实际执行 Pi 摘要请求与树分支 |
+| [retrieval.py](hospital_agent/retrieval.py) · [test_retrieval.py](tests/test_retrieval.py) | 匹配目标名称、别名和本地多语言向量，区分同一目录下的不同诉求 | 只将该会话已有的已校验目标交给 Pi 恢复分支 |
 | [hospital_agent/persona.md](hospital_agent/persona.md) | 固定的人设、工具边界、危机优先级，服务启动时读取 | 第 4 章 §4.3，`systemPromptOverride` 的静态底稿 |
 | [hospital_agent/catalog.json](hospital_agent/catalog.json) | 公开目录供模型写答复；预约记录和安全话术只由 Python 读取 | 第 5 章，医院工具使用的本地资料 |
 | [hospital_agent/bridge.py](hospital_agent/bridge.py) | 每次运行启动一个 Node 子进程，通过 stdin 传递服务端规则、补充和取消指令，读取回执并回收进程 | 第 2、7 章，Python 和 Pi 的调用边界 |

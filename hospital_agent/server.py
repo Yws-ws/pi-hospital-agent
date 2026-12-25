@@ -15,6 +15,7 @@ from .bridge import ServiceError, run_pi
 from .history import first_subject, fold_history, public_exchange, returns_to_first
 from .live import LiveRun
 from .memory import PublicMemory
+from .retrieval import REVISIT, named_goals
 from .policy import DIRECTORY, LOCAL_TOPICS, MAX_QUESTION_CHARS, local_reply, prepare_turn, public_reply_allowed, resolve_reply_style
 
 log = logging.getLogger("uvicorn.error")
@@ -92,7 +93,7 @@ async def complete_turn(request, bridge_call, deadline):
         await asyncio.gather(worker, disconnect, return_exceptions=True)
 
 
-def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline=45, memory_model=None):
+def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline=45, memory_model=None, search=None):
     if not key or not key.strip():
         raise ValueError("请配置 DEEPSEEK_API_KEY。")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -173,9 +174,11 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
         memory = previous.memory if previous else PublicMemory()
         patient = accounts[token]
 
+        revisit = returns_to_first(body.question)
+        returning = REVISIT.search(body.question)
+
         def prepare(question, revised=False):
-            revisit = returns_to_first(question)
-            target = (memory.first or first) if revisit else memory.recall(question)
+            # 分支只在 HTTP 首问进入时选一次。运行中的补充仍由原 Pi 会话消费。
             turn = prepare_turn(question, patient is not None and body.includeMyVisit and not revised, style,
                                 target["topics"] if target else history["answeredPublicTopics"], language,
                                 returning=bool(target), supplement=revised)
@@ -186,8 +189,10 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
                 turn["dynamicPrompt"] += f"\n患者要回到{turn['returnLabel']}。当前关注：" + "、".join(focus) + "。分支摘要仅供背景。"
             elif revisit and not first:
                 turn["dynamicPrompt"] += "\n本会话没有可回顾的公开问题，请患者再说明想问的事项。"
-            elif not turn["localTopic"]:
-                turn["memory"] = [n for n in memory.recent if set(n["topics"]).intersection(turn["prefetched"])][-2:]
+            elif not turn["localTopic"] and not returning:
+                named = named_goals(question)
+                turn["memory"] = [n for n in memory.recent if set(n["topics"]).intersection(turn["prefetched"])
+                                  and (not named or named.intersection(n["focus"]))][-2:]
             turn["pendingClarification"] = previous.pending_clarification if previous and not (revisit or target) else None
             turn["exchanges"] = exchanges if not turn["localTopic"] else []
             turn["archive"] = older
@@ -260,15 +265,20 @@ def create_app(accounts, key, model="deepseek-flash", *, bridge=run_pi, deadline
             state.live = None
             state.busy = False
 
-        turn = prepare(body.question)
         state.busy = True
-        if request.url.path.endswith("/stream"):
-            state.live = LiveRun(turn, prepare, invoke, finish, release, deadline)
-            return state.live
         try:
+            target = (memory.first or first) if revisit else None
+            if returning and not revisit:
+                # 本地编码不能阻塞 FastAPI 事件循环或其他患者的插话。
+                target = await asyncio.to_thread(memory.recall, body.question, search)
+            turn = prepare(body.question)
+            if request.url.path.endswith("/stream"):
+                state.live = LiveRun(turn, prepare, invoke, finish, release, deadline)
+                return state.live
             result = await complete_turn(request, invoke(turn), deadline)
             return JSONResponse(finish(turn, result), headers={"Cache-Control": "no-store"})
         finally:
-            release()
+            if state.live is None:
+                release()
 
     return app

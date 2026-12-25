@@ -1,6 +1,6 @@
 # 松汀医院客服智能体 · 记忆模型实验
 
-本分支 `codex/hospital-memory-llm` 从 `660e9d3` 建立。所有医院资料和预约都是模拟数据。适合演示导诊、服务查询与多轮交互，尚未接入医院生产系统。
+本分支 `codex/hospital-memory-retrieval` 从记忆模型版本 `871363a` 建立。所有医院资料和预约都是模拟数据。适合演示导诊、服务查询与多轮交互，尚未接入医院生产系统。
 
 ## 一分钟项目介绍
 
@@ -113,7 +113,27 @@ python -m hospital_agent ask visitor "回到最开始的问题，在哪里借？
 | 9 | 再说之前的服务时间 | 相应摘要已退出，不恢复旧分支。可按新问题重新查目录。 |
 | 10 | 再说之前的停车位置 | 不能用同属 `travel` 的轮椅目标冒充停车咨询。重新查公开资料。 |
 
-回访依赖显式的回指词和可匹配的目标名称或目录线索。摘要生成用到了模型，检索使用本地规则。任意同义句检索、跨账户记忆、重启后恢复会话均不在此实验范围内。
+**第 3、5 轮为什么没有新摘要任务？** 触发条件是旧窗口中有未提交的公开问答即将移出。第 3 轮移出的第 1 轮在首问时已经提交。第 5 轮移出的第 3 轮在第 4 轮已经与第 2 轮合批提交。第 3、5 轮本身仍被保留，在本例中分别于第 4、6 轮送去摘要。压缩或分叉可能改变这个节奏。`submitted` 表示已调度，实际结果以后台日志为准。
+
+### 本地向量检索
+
+1. [server.py](../hospital_agent/server.py) 在每次 HTTP 首问时选择分支。“回到最开始的问题”优先用单独保留的首问，同一运行中的插话仍由 Pi 原生 steering 处理。
+2. [memory.py](../hospital_agent/memory.py) 的 `recall` 只为有明确回指的请求检索。先用目标名称与别名，例如“代步设备”匹配“轮椅借用”。若同一条记忆还有其他目标，选中分支时只带回匹配部分。未命中时，不把同一目录下的其他摘要注入本次回访。
+3. 对尚未识别的简短回访，[retrieval.py](../hospital_agent/retrieval.py) 可调用本地多语言 MiniLM 编码。启动时只缓存公开目标和较长别名向量，患者问题的向量只用于当次计算。按目标取最高余弦相似度，第一名至少 0.70 且领先第二个不同目标至少 0.10 才采纳。阈值是本项目的实验参数，仍可能误判。
+4. 检索比较整个公开目录，随后检查当前会话是否实际保留了该目标。例如只问过轮椅，却要求“再说把汽车放在哪”，即使识别出停车目标，也不会用轮椅候选替代。未命中可以作为新咨询重新查目录。向量检索不调用 DeepSeek，不改变授权。
+
+在完成 README 的基础依赖安装后，可选用下列 PowerShell 命令准备向量检索。仅准备权重时需要访问模型仓库。标准安装和默认 Docker 镜像都可以只用名称与别名。服务端启动不下载权重，模型不可用时会回退。
+
+```powershell
+uv pip install --python .\.venv\Scripts\python.exe -r requirements-embeddings.txt
+.\.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; from hospital_agent.retrieval import MODEL_ID; snapshot_download(MODEL_ID, allow_patterns=['*.json','model.safetensors','*.model','*.txt'])"
+$env:HF_HUB_OFFLINE="1"
+$env:OMP_NUM_THREADS="2"
+$env:HOSPITAL_EMBEDDING_CHECK="1"
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_retrieval.py -v
+```
+
+[检索测试](../tests/test_retrieval.py) 会用本地模型验证词表之外的“辅助出行的器具”“把汽车放在哪”“到哪里领药”，并检查含糊表达、相近得分、不可用模型和跨账户请求。记忆摘要本身仍由前述独立模型生成，仅保存在当前有效会话内。
 
 ### 运行中补充和个人信息
 
